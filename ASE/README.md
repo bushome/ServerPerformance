@@ -311,8 +311,9 @@ All on RCON, or in the in-game console as an admin (`cheat ServerPerformance.Sta
 
 | Command | What it does |
 |---|---|
-| `ServerPerformance.Stats` | Uptime, players, tick rate (average/min/max since the last stats line), UObjects (live, array slots used, array size, objects kept outside GC), dinos, structures, memory, network (upload/download, ping, packet loss, bandwidth-limited share), forced collections, and the current engine value of each configured variable. |
-| `ServerPerformance.Stats json` | The same as one line of JSON, for scripts and monitoring tools. |
+| `ServerPerformance.Stats` | Uptime, players, tick rate, hitches, UObjects, dinos, structures, memory, network and forced collections. |
+| `ServerPerformance.Stats verbose` | Adds the current engine value of every configured variable. |
+| `ServerPerformance.Stats json` | All stats and configured variables as one line of JSON for monitoring tools. |
 | `ServerPerformance.CVar <name>` | The engine's current value of any console variable. |
 | `ServerPerformance.CVar <name> <value>` | Sets it now and confirms the engine took it. Not saved: add it to `ConsoleVariables` to keep it. A variable that is also in the config goes back to the config value on the next reapply. |
 | `ServerPerformance.CVars` | Each configured variable: wanted value, engine value, status (`applied`, `rejected`, `not found`), the value it had before, and the engine's reason if refused. |

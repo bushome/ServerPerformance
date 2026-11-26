@@ -784,7 +784,7 @@ namespace Perf
 	}
 
 	// Multi-line text for the Stats command.
-	inline std::string FormatStatsText(const Snapshot& s)
+	inline std::string FormatStatsText(const Snapshot& s, bool show_cvars)
 	{
 		using namespace Detail;
 		std::string out;
@@ -804,8 +804,11 @@ namespace Perf
 			out += FormatNetText(s.net) + "\n";
 		out += "Forced GCs: " + std::to_string(s.forced_gcs) + ", last " + (s.seconds_since_forced_gc < 0
 			? std::string("never") : FormatDuration(s.seconds_since_forced_gc) + " ago") + "\n";
-		for (const auto& [name, value] : s.cvars)
-			out += name + " = " + value + "\n";
+		if (show_cvars)
+		{
+			for (const auto& [name, value] : s.cvars)
+				out += name + " = " + value + "\n";
+		}
 		if (!out.empty() && out.back() == '\n')
 			out.pop_back();
 		return out;

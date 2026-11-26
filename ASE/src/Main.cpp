@@ -510,7 +510,7 @@ namespace
 
 	long long g_next_stats = 0;
 
-	Perf::Snapshot TakeSnapshot()
+	Perf::Snapshot TakeSnapshot(bool include_cvars = false)
 	{
 		Perf::Snapshot s;
 		s.uptime_seconds = g_clock;
@@ -548,8 +548,11 @@ namespace
 		s.forced_gcs = g_forced_gcs;
 		s.seconds_since_forced_gc = g_last_gc < 0 ? -1 : g_clock - g_last_gc;
 
-		for (const CVarState& state : g_cvars)
-			s.cvars.emplace_back(state.name, ReadCVar(state.name).value_or("?"));
+		if (include_cvars)
+		{
+			for (const CVarState& state : g_cvars)
+				s.cvars.emplace_back(state.name, ReadCVar(state.name).value_or("?"));
+		}
 		return s;
 	}
 
@@ -720,10 +723,11 @@ namespace
 
 	std::string CmdStats(const std::vector<std::string>& args)
 	{
-		const Perf::Snapshot snapshot = TakeSnapshot();
-		if (args.size() > 1 && Perf::Lower(args[1]) == "json")
+		const std::string mode = args.size() > 1 ? Perf::Lower(args[1]) : std::string();
+		const Perf::Snapshot snapshot = TakeSnapshot(mode == "json" || mode == "verbose");
+		if (mode == "json")
 			return Perf::StatsJson(snapshot).dump();
-		return Perf::FormatStatsText(snapshot);
+		return Perf::FormatStatsText(snapshot, mode == "verbose");
 	}
 
 	std::string CmdForceGC(const std::vector<std::string>& args)

@@ -301,7 +301,8 @@ static void TestStatsText()
 	s.net.in_kbps_avg = 120; s.net.in_kbps_peak = 300; s.net.ping_ms_avg = 45; s.net.ping_ms_max = 210;
 	s.net.out_loss_pct = 0.25; s.net.in_loss_pct = 0.1; s.net.saturated_pct = 1.2;
 
-	const std::string text = FormatStatsText(s);
+	const std::string text = FormatStatsText(s, true);
+	CHECK(FormatStatsText(s, false).find("t.MaxFPS") == std::string::npos);
 	CHECK(text.find("Uptime 1h 2m, players 12") != std::string::npos);
 	CHECK(text.find("avg 29.9, min 18.0, max 30.0, hitches 2") != std::string::npos);
 	CHECK(text.find("1500000 live, 1600000 slots used of 2162688") != std::string::npos);
@@ -330,8 +331,8 @@ static void TestStatsText()
 	CHECK(Near(j["network"]["ping_ms_max"].get<double>(), 210));
 
 	Snapshot unknown;
-	CHECK(FormatStatsText(unknown).find("UObjects: ? live") != std::string::npos);
-	CHECK(FormatStatsText(unknown).find("Dinos") == std::string::npos);
+	CHECK(FormatStatsText(unknown, false).find("UObjects: ? live") != std::string::npos);
+	CHECK(FormatStatsText(unknown, false).find("Dinos") == std::string::npos);
 	CHECK(StatsJson(unknown)["players"].is_null());
 	CHECK(StatsJson(unknown)["network"].is_null());
 	CHECK(FormatStatsLine(unknown).find("connections=") == std::string::npos);
