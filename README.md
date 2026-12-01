@@ -25,8 +25,8 @@ Lost Colony live save); the ASE version has not run on a server yet.
 
 | Folder | Game | Server API (submodule) | Player key |
 |---|---|---|---|
-| [`ASA`](ASA/README.md) | ARK: Survival Ascended | [AsaApi](https://github.com/ArkServerApi/AsaApi) at `ASA/extern/AsaApi` | not used (no per-player data) |
-| [`ASE`](ASE/README.md) | ARK: Survival Evolved | [ArkServerApi (AseApi)](https://github.com/ArkServerApi/AseApi) at `ASE/extern/AseApi` | not used (no per-player data) |
+| [`ASA`](ASA/README.md) | ARK: Survival Ascended | [AsaApi](https://github.com/bushome/AsaApi) at `ASA/extern/AsaApi` | not used (no per-player data) |
+| [`ASE`](ASE/README.md) | ARK: Survival Evolved | [AseApi, Aquatica build](https://github.com/bushome/AseApi) at `ASE/extern/AseApi` | not used (no per-player data) |
 
 Each folder is a self-contained Visual Studio solution. Clone with submodules:
 

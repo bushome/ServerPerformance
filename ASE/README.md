@@ -1,6 +1,6 @@
 # ServerPerformance (ASE)
 
-An [ArkServerApi](https://github.com/ArkServerApi/AseApi) plugin for ARK: Survival Evolved servers. It sets engine
+An [AseApi](https://github.com/bushome/AseApi) plugin for ARK: Survival Evolved servers. It sets engine
 **console variables** from its config and confirms with the engine that each one took, requests **garbage
 collections** on a schedule, can lower how often **structures replicate**, and reports the server's real
 **tick rate**, UObject counts, dino and structure counts and memory, on demand and in a rotating stats log.
@@ -70,7 +70,7 @@ processor, so names and values are restricted to what a console variable looks l
 
 Requirements: Visual Studio 2026 with the "Desktop development with C++" workload (v145 toolset), and Git.
 
-ArkServerApi is a git submodule at `extern\AseApi`. After cloning the repository:
+AseApi is a git submodule at `extern\AseApi`. After cloning the repository:
 
 ```
 git submodule update --init --recursive
@@ -394,4 +394,4 @@ logic_tests.exe configs\config.commented.json --shipped
 | `configs\PluginInfo.json` | Plugin metadata read by ArkServerApi. |
 | `..\THIRD-PARTY-NOTICES.md` | License notices for nlohmann/json, spdlog and the fmt copy bundled with spdlog, compiled into the DLL. Copied into the build output. |
 | `tests\logic_tests.cpp` | Stand-alone tests for `PerfLogic.h` and the shipped config. |
-| `extern\AseApi` | ArkServerApi submodule the plugin builds against. |
+| `extern\AseApi` | AseApi submodule the plugin builds against. |
