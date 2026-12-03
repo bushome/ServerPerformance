@@ -101,6 +101,42 @@ namespace Engine
 		}
 	}
 
+	// The executable's CodeView record identifies the PDB used to verify ExecOutput.
+	inline bool HasVerifiedOutputDeviceLayout()
+	{
+		const auto* image = reinterpret_cast<const BYTE*>(GetModuleHandleW(nullptr));
+		const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+		const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + dos->e_lfanew);
+		const auto& debug = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+		const DWORD image_size = nt->OptionalHeader.SizeOfImage;
+		if (!debug.VirtualAddress || debug.VirtualAddress >= image_size || debug.Size > image_size - debug.VirtualAddress)
+			return false;
+
+		struct CodeView
+		{
+			DWORD signature;
+			GUID guid;
+			DWORD age;
+		};
+		constexpr GUID dedicated{0x1ea687d3, 0xde66, 0x46b6, {0x95, 0x39, 0x7c, 0x3a, 0x51, 0xeb, 0x5a, 0x46}};
+		constexpr GUID steam{0x2b8aceca, 0xe9d6, 0x4c48, {0x98, 0x01, 0x11, 0x35, 0x4f, 0xb9, 0x42, 0xc8}};
+		const auto* entries = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(image + debug.VirtualAddress);
+		for (size_t i = 0; i < debug.Size / sizeof(*entries); ++i)
+		{
+			const auto& entry = entries[i];
+			if (entry.Type != IMAGE_DEBUG_TYPE_CODEVIEW || entry.SizeOfData < sizeof(CodeView)
+				|| !entry.AddressOfRawData || entry.AddressOfRawData >= image_size
+				|| sizeof(CodeView) > image_size - entry.AddressOfRawData)
+				continue;
+			CodeView data{};
+			std::memcpy(&data, image + entry.AddressOfRawData, sizeof(data));
+			constexpr DWORD rsds = 0x53445352;
+			if (data.signature == rsds && data.age == 1 && (data.guid == dedicated || data.guid == steam))
+				return true;
+		}
+		return false;
+	}
+
 	inline void RequireSymbols()
 	{
 		using namespace Detail;
@@ -137,6 +173,11 @@ namespace Engine
 
 		const bool engine = ok("Global.GEngine");
 		g_exec = ok("Global.IConsoleManager::Singleton") && ok("FConsoleManager.ProcessUserConsoleInput");
+		if (g_exec && !HasVerifiedOutputDeviceLayout())
+		{
+			g_exec = false;
+			Log::GetLog()->warn("Console variable execution disabled until FOutputDevice is verified for this build");
+		}
 		g_purge_field = engine && ok("UEngine.TimeBetweenPurgingPendingKillObjects");
 		g_gc = ok("UWorld.ForceGarbageCollection");
 		g_trim = ok("FMemory.Trim");
@@ -168,9 +209,8 @@ namespace Engine
 	// Console commands
 	// --------------------------------------------------------------------------------------------
 
-	// Collects what the engine prints while running a command. Its virtual functions are in the order
-	// of this engine version's FOutputDevice, followed by its two flags, so the engine can use it
-	// wherever it expects an FOutputDevice (the engine only calls Serialize on it here).
+	// FOutputDevice from Aquatica PDB 1ea687d3-de66-46b6-9539-7c3a51eb5a46 age 1.
+	// Its five virtuals are followed by the two flags at offsets 8 and 9.
 	class ExecOutput
 	{
 	public:
@@ -178,8 +218,6 @@ namespace Engine
 		virtual void Serialize(const wchar_t* text, unsigned char /*verbosity*/, const void* /*category*/) { Append(text); }
 		virtual void Flush() {}
 		virtual void TearDown() {}
-		virtual void Dump(void* /*archive*/) {}
-		virtual bool IsMemoryOnly() const { return true; }
 		virtual bool CanBeUsedOnAnyThread() const { return false; }
 
 		bool suppress_event_tag = true;
