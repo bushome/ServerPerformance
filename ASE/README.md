@@ -1,6 +1,6 @@
 # ServerPerformance (ASE)
 
-An [AseApi](https://github.com/bushome/AseApi) plugin for ARK: Survival Evolved servers. It sets engine
+An [AseApi](https://github.com/bushome/AseApi-Aquatica) plugin for ARK: Survival Evolved servers. It sets engine
 **console variables** from its config and confirms with the engine that each one took, requests **garbage
 collections** on a schedule, can lower how often **structures replicate**, and reports the server's real
 **tick rate**, UObject counts, dino and structure counts and memory, on demand and in a rotating stats log.
