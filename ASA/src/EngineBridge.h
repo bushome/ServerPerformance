@@ -6,6 +6,7 @@
 // AsaApi utilities), so the ASE build differs here and in Main.cpp only.
 
 #include "API/ARK/Ark.h"
+#include "Misc/OutputDevice.h"
 
 #include <psapi.h>
 
@@ -26,6 +27,7 @@ namespace Engine
 
 	inline constexpr const char* kFunctions[] = {
 		"FConsoleManager.ProcessUserConsoleInput(wchar_t*,FOutputDevice&,UWorld*)",
+		"FOutputDevice.SerializeRecord(UE::FLogRecord&)",
 		"UEngine.ForceGarbageCollection(bool)",
 		"FMemory.Trim(bool)",
 		"Global.GetObjectsOfClass(UClass*,TArray<UObject*,TSizedDefaultAllocator<32>>&,bool,EObjectFlags,EInternalObjectFlags)",
@@ -77,40 +79,27 @@ namespace Engine
 	// Console commands
 	// --------------------------------------------------------------------------------------------
 
-	// Collects what the engine prints while running a command. The virtual functions are declared in
-	// exactly the order of the engine's FOutputDevice (API/UE/Misc/OutputDevice.h), followed by its two
-	// flags, so the engine can use it wherever it expects an FOutputDevice. It is a separate class
-	// rather than a subclass because FOutputDevice::SerializeRecord has no definition outside the
-	// engine, and a subclass would need one to link.
-	class ExecOutput
+	// The SDK base provides the layout and virtual dispatch.
+	class ExecOutput final : public FOutputDevice
 	{
 	public:
-		virtual ~ExecOutput() = default;
-		virtual void Serialize(const TCHAR* text, ELogVerbosity::Type /*verbosity*/, const FName& /*category*/) { Append(text); }
-		virtual void Serialize(const TCHAR* text, ELogVerbosity::Type /*verbosity*/, const FName& /*category*/, const double /*time*/) { Append(text); }
-		virtual void SerializeRecord(const UE::FLogRecord& /*record*/) {}
-		virtual void Flush() {}
-		virtual void TearDown() {}
-		virtual void Dump(class FArchive& /*archive*/) {}
-		virtual bool IsMemoryOnly() const { return true; }
-		virtual bool CanBeUsedOnAnyThread() const { return false; }
-		virtual bool CanBeUsedOnMultipleThreads() const { return false; }
-		virtual bool CanBeUsedOnPanicThread() const { return false; }
-
-		// Same position and meaning as FOutputDevice's protected members.
-		bool suppress_event_tag = true;
-		bool auto_emit_line_terminator = false;
-
-		std::wstring text;
-
-	private:
-		void Append(const TCHAR* line)
+		ExecOutput()
 		{
-			if (line == nullptr)
+			SetSuppressEventTag(true);
+			SetAutoEmitLineTerminator(false);
+		}
+
+		void Serialize(const TCHAR* line, ELogVerbosity::Type, const FName&) override
+		{
+			if (!line)
 				return;
 			text += line;
 			text += L'\n';
 		}
+
+		bool IsMemoryOnly() const override { return true; }
+
+		std::wstring text;
 	};
 
 	struct ExecResult
@@ -133,7 +122,7 @@ namespace Engine
 
 		const std::wstring wide = AsaApi::Tools::Utf8Decode(command);
 		ExecOutput output;
-		result.handled = NativeCall<bool, const wchar_t*, ExecOutput*, UWorld*>(manager,
+		result.handled = NativeCall<bool, const wchar_t*, FOutputDevice*, UWorld*>(manager,
 			"FConsoleManager.ProcessUserConsoleInput(wchar_t*,FOutputDevice&,UWorld*)",
 			wide.c_str(), &output, AsaApi::GetApiUtils().GetWorld());
 		result.output = AsaApi::Tools::Utf8Encode(output.text);

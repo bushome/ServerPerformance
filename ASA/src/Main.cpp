@@ -22,6 +22,7 @@
 // RCON / admin console commands, all on the game thread.
 
 #include "API/ARK/Ark.h"
+#include "Logger/spdlog/async_logger.h"
 #include "Logger/spdlog/sinks/file_sinks.h"
 
 #include <chrono>
@@ -31,10 +32,17 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "EngineBridge.h"
 #include "PerfLogic.h"
+
+// The SDK declares this virtual member. The implementation lives in the game executable.
+void FOutputDevice::SerializeRecord(const UE::FLogRecord& record)
+{
+	NativeCall<void, const UE::FLogRecord*>(this, "FOutputDevice.SerializeRecord(UE::FLogRecord&)", &record);
+}
 
 #ifndef PROJECT_NAME
 #define PROJECT_NAME "ServerPerformance"
@@ -42,6 +50,7 @@
 
 namespace
 {
+	bool g_initialized = false;
 	using Perf::Settings;
 
 	constexpr const char* kTimerId = PROJECT_NAME "_Timer";
@@ -74,9 +83,9 @@ namespace
 		{
 			auto sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(PluginDir() + "/" PROJECT_NAME "_stats.log",
 				static_cast<std::size_t>(g_settings.stats_log_max_mb) * 1024 * 1024, static_cast<std::size_t>(g_settings.stats_log_files));
-			g_stats_log = std::make_shared<spdlog::logger>(PROJECT_NAME "_stats", sink);
+			g_stats_log = std::make_shared<spdlog::async_logger>(PROJECT_NAME "_stats", sink, 256,
+				spdlog::async_overflow_policy::discard_log_msg, nullptr, std::chrono::seconds(1));
 			g_stats_log->set_pattern("%Y-%m-%d %H:%M:%S %v");
-			g_stats_log->flush_on(spdlog::level::info);
 			g_stats_log_mb = g_settings.stats_log_max_mb;
 			g_stats_log_files = g_settings.stats_log_files;
 		}
@@ -866,6 +875,8 @@ namespace
 // Called by AsaApi when the plugin is loaded.
 extern "C" __declspec(dllexport) void Plugin_Init()
 {
+	if (g_initialized)
+		return;
 	Log::Get().Init(PROJECT_NAME);
 
 	// A missing offset stops the plugin from loading here, rather than the server later.
@@ -884,11 +895,14 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 		AsaApi::GetCommands().AddRconCommand(command.name, &OnRcon);
 	}
 	AsaApi::GetCommands().AddOnTimerCallback(kTimerId, &OnTimer);
+	g_initialized = true;
 }
 
 // Called by AsaApi when the plugin is unloaded.
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
+	if (!std::exchange(g_initialized, false))
+		return;
 	AsaApi::GetCommands().RemoveOnTimerCallback(kTimerId);
 	for (const CommandEntry& command : kCommands)
 	{
