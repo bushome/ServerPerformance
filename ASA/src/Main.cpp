@@ -37,6 +37,7 @@
 
 #include "EngineBridge.h"
 #include "PerfLogic.h"
+#include "PluginGuards.h"
 
 // The SDK declares this virtual member. The implementation lives in the game executable.
 void FOutputDevice::SerializeRecord(const UE::FLogRecord& record)
@@ -872,6 +873,13 @@ namespace
 	}
 } // namespace
 
+namespace
+{
+	// Everything registered with the API (PluginGuards.h). Clearing it removes the console/RCON
+	// commands and the timer.
+	std::vector<PluginGuards::Registration> g_registrations;
+} // namespace
+
 // Called by AsaApi when the plugin is loaded.
 extern "C" __declspec(dllexport) void Plugin_Init()
 {
@@ -891,10 +899,10 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 
 	for (const CommandEntry& command : kCommands)
 	{
-		AsaApi::GetCommands().AddConsoleCommand(command.name, &OnConsole);
-		AsaApi::GetCommands().AddRconCommand(command.name, &OnRcon);
+		g_registrations.push_back(PluginGuards::ConsoleCommand(command.name, &OnConsole));
+		g_registrations.push_back(PluginGuards::RconCommand(command.name, &OnRcon));
 	}
-	AsaApi::GetCommands().AddOnTimerCallback(kTimerId, &OnTimer);
+	g_registrations.push_back(PluginGuards::TimerCallback(kTimerId, &OnTimer));
 	g_initialized = true;
 }
 
@@ -903,12 +911,7 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 {
 	if (!std::exchange(g_initialized, false))
 		return;
-	AsaApi::GetCommands().RemoveOnTimerCallback(kTimerId);
-	for (const CommandEntry& command : kCommands)
-	{
-		AsaApi::GetCommands().RemoveConsoleCommand(command.name);
-		AsaApi::GetCommands().RemoveRconCommand(command.name);
-	}
+	g_registrations.clear(); // removes the commands and the timer
 
 	try
 	{

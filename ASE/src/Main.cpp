@@ -39,6 +39,7 @@
 
 #include "EngineBridge.h"
 #include "PerfLogic.h"
+#include "PluginGuards.h"
 
 #ifndef PROJECT_NAME
 #define PROJECT_NAME "ServerPerformance"
@@ -867,6 +868,13 @@ namespace
 	}
 } // namespace
 
+namespace
+{
+	// Everything registered with the API (PluginGuards.h). Clearing it removes the console/RCON
+	// commands and the timer.
+	std::vector<PluginGuards::Registration> g_registrations;
+} // namespace
+
 // Called by ArkServerApi when the plugin is loaded.
 extern "C" __declspec(dllexport) void Plugin_Init()
 {
@@ -885,21 +893,16 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 
 	for (const CommandEntry& command : kCommands)
 	{
-		ArkApi::GetCommands().AddConsoleCommand(command.name, &OnConsole);
-		ArkApi::GetCommands().AddRconCommand(command.name, &OnRcon);
+		g_registrations.push_back(PluginGuards::ConsoleCommand(command.name, &OnConsole));
+		g_registrations.push_back(PluginGuards::RconCommand(command.name, &OnRcon));
 	}
-	ArkApi::GetCommands().AddOnTimerCallback(kTimerId, &OnTimer);
+	g_registrations.push_back(PluginGuards::TimerCallback(kTimerId, &OnTimer));
 }
 
 // Called by ArkServerApi when the plugin is unloaded.
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
-	ArkApi::GetCommands().RemoveOnTimerCallback(kTimerId);
-	for (const CommandEntry& command : kCommands)
-	{
-		ArkApi::GetCommands().RemoveConsoleCommand(command.name);
-		ArkApi::GetCommands().RemoveRconCommand(command.name);
-	}
+	g_registrations.clear(); // removes the commands and the timer
 
 	try
 	{

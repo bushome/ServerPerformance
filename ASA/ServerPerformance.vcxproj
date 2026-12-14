@@ -12,6 +12,7 @@
   <ItemGroup>
     <ClInclude Include="src\EngineBridge.h" />
     <ClInclude Include="src\PerfLogic.h" />
+    <ClInclude Include="src\PluginGuards.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="README.md" />
