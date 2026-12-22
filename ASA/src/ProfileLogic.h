@@ -1,0 +1,499 @@
+#pragma once
+
+// Pure logic for the ServerPerformance game-thread profiler: per-class and per-function timing with
+// inclusive and exclusive time, the slowest frames with every timed call in them, and the reports
+// (summary text, CSV, and a Chrome trace that opens in https://ui.perfetto.dev).
+//
+// Like PerfLogic.h this header has no dependency on the game or on server API game types, so it is
+// unit-tested on any machine and shared unchanged by the ASA and ASE builds. The game side
+// (Profiler.h) only passes in opaque keys (the address of a class or function), timestamps in CPU
+// ticks, and names. See tests/logic_tests.cpp.
+//
+// Everything here runs on the game thread only; nothing is locked.
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "json.hpp"
+
+namespace Prof
+{
+	using Ticks = std::uint64_t;
+
+	// What a timed call is. Each kind is one hook on the game side.
+	enum class Kind : std::uint8_t
+	{
+		ActorTick,        // an actor's tick function, keyed by the actor's class
+		ComponentTick,    // a component's tick function, keyed by the component's class
+		Event,            // UObject::ProcessEvent: Blueprint events, RPCs, keyed by the function
+		Replication,      // sending actor updates to the connected players
+		GarbageCollect,   // a garbage collection (reachability analysis)
+		GarbagePurge,     // destroying what a collection found, spread over frames
+		Navigation,       // the navigation system's tick
+		Tickables,        // FTickableGameObject: subsystems and other non-actor tickers
+		Count
+	};
+
+	inline const char* KindName(Kind kind)
+	{
+		switch (kind)
+		{
+		case Kind::ActorTick: return "ActorTick";
+		case Kind::ComponentTick: return "ComponentTick";
+		case Kind::Event: return "Event";
+		case Kind::Replication: return "Replication";
+		case Kind::GarbageCollect: return "GarbageCollect";
+		case Kind::GarbagePurge: return "GarbagePurge";
+		case Kind::Navigation: return "Navigation";
+		case Kind::Tickables: return "Tickables";
+		default: return "?";
+		}
+	}
+
+	struct Options
+	{
+		int worst_frames = 10;              // frames kept with every call in them, for the trace
+		Ticks min_trace_event_ticks = 0;    // calls shorter than this are left out of the trace
+		std::size_t max_events_per_frame = 20000;
+	};
+
+	struct Stat
+	{
+		std::uint64_t calls = 0;
+		Ticks inclusive = 0;   // the call and everything it called
+		Ticks exclusive = 0;   // the call minus the timed calls inside it
+		Ticks longest = 0;     // longest single call, inclusive
+	};
+
+	struct Entry
+	{
+		Kind kind = Kind::Count;
+		const void* key = nullptr;
+		std::string name;
+		Stat stat;
+	};
+
+	struct TraceEvent
+	{
+		std::uint32_t entry = 0;
+		std::uint16_t depth = 0;
+		Ticks start = 0;      // ticks since the capture started
+		Ticks duration = 0;
+	};
+
+	struct FrameRecord
+	{
+		std::uint64_t number = 0;   // the engine's frame counter
+		Ticks start = 0;            // since the capture started: the first timed call of the frame
+		Ticks interval = 0;         // to the first timed call of the next frame
+		Ticks covered = 0;          // time inside timed calls at the outermost level
+		Ticks thread_cycles = 0;    // game-thread CPU cycles during the frame (0 = not measured)
+		std::vector<TraceEvent> events;
+		bool events_truncated = false;
+	};
+
+	// Collects one capture. Use: Index() for the key (and SetName() if it was new), Push() when a
+	// timed call starts, Pop() when it ends. BeginFrame() whenever the engine's frame counter moved.
+	class Recorder
+	{
+	public:
+		static constexpr std::size_t kMaxDepth = 128;
+
+		explicit Recorder(Options options, Ticks capture_start)
+			: options_(options), capture_start_(capture_start)
+		{
+			entries_.reserve(4096);
+			index_.reserve(8192);
+			current_.events.reserve(1024);
+		}
+
+		// Index of the entry for this kind and key; `created` tells whether it is new (and needs a name).
+		std::uint32_t Index(Kind kind, const void* key, bool& created)
+		{
+			const KeyType k{ key, kind };
+			const auto it = index_.find(k);
+			if (it != index_.end())
+			{
+				created = false;
+				return it->second;
+			}
+			created = true;
+			const auto index = static_cast<std::uint32_t>(entries_.size());
+			Entry entry;
+			entry.kind = kind;
+			entry.key = key;
+			entry.name = KindName(kind);
+			entries_.push_back(std::move(entry));
+			index_.emplace(k, index);
+			return index;
+		}
+
+		void SetName(std::uint32_t index, std::string name)
+		{
+			if (index < entries_.size() && !name.empty())
+				entries_[index].name = std::move(name);
+		}
+
+		std::uint64_t CurrentFrame() const { return current_.number; }
+		bool HasFrame() const { return have_frame_; }
+
+		// The engine's frame counter changed. `now` is the time of the first timed call in the new frame.
+		void BeginFrame(std::uint64_t number, Ticks now, Ticks thread_cycles_total)
+		{
+			const Ticks t = Since(now);
+			if (have_frame_)
+			{
+				current_.interval = t > current_.start ? t - current_.start : 0;
+				current_.thread_cycles = (thread_cycles_total >= frame_cycles_start_ && frame_cycles_start_ != 0)
+					? thread_cycles_total - frame_cycles_start_ : 0;
+				FinishFrame();
+			}
+			have_frame_ = true;
+			current_.number = number;
+			current_.start = t;
+			current_.interval = 0;
+			current_.covered = 0;
+			current_.thread_cycles = 0;
+			current_.events.clear();
+			current_.events_truncated = false;
+			frame_cycles_start_ = thread_cycles_total;
+		}
+
+		void Push(std::uint32_t entry, Ticks now)
+		{
+			if (depth_ >= kMaxDepth)
+			{
+				++overflow_depth_;
+				++overflow_calls_;
+				return;
+			}
+			stack_[depth_++] = Frame{ entry, now, 0 };
+		}
+
+		void Pop(Ticks now)
+		{
+			if (overflow_depth_ > 0)
+			{
+				--overflow_depth_;
+				return;
+			}
+			if (depth_ == 0)
+				return;
+			const Frame frame = stack_[--depth_];
+			const Ticks inclusive = now > frame.start ? now - frame.start : 0;
+			const Ticks exclusive = inclusive > frame.child ? inclusive - frame.child : 0;
+
+			Stat& stat = entries_[frame.entry].stat;
+			++stat.calls;
+			stat.inclusive += inclusive;
+			stat.exclusive += exclusive;
+			stat.longest = (std::max)(stat.longest, inclusive);
+
+			if (depth_ > 0)
+				stack_[depth_ - 1].child += inclusive;
+			else
+			{
+				current_.covered += inclusive;
+				covered_total_ += inclusive;
+			}
+
+			if (have_frame_ && inclusive >= options_.min_trace_event_ticks)
+			{
+				if (current_.events.size() < options_.max_events_per_frame)
+					current_.events.push_back(TraceEvent{ frame.entry, static_cast<std::uint16_t>(depth_), Since(frame.start), inclusive });
+				else
+					current_.events_truncated = true;
+			}
+		}
+
+		// Time the profiler spent on its own work (naming a new class or function) inside the current
+		// call: taken out of that call's exclusive time and reported separately.
+		void AddOverhead(Ticks ticks)
+		{
+			overhead_ += ticks;
+			if (depth_ > 0)
+				stack_[depth_ - 1].child += ticks;
+		}
+
+		std::size_t Depth() const { return depth_; }
+		const std::vector<Entry>& Entries() const { return entries_; }
+		const std::vector<FrameRecord>& WorstFrames() const { return worst_; }
+		std::uint64_t FramesFinished() const { return frames_finished_; }
+		Ticks IntervalTotal() const { return interval_total_; }
+		Ticks LongestInterval() const { return longest_interval_; }
+		Ticks CoveredTotal() const { return covered_total_; }
+		Ticks CoveredInFinishedFrames() const { return covered_finished_; }
+		Ticks CyclesInFinishedFrames() const { return cycles_finished_; }
+		Ticks Overhead() const { return overhead_; }
+		std::uint64_t OverflowCalls() const { return overflow_calls_; }
+		Ticks CaptureStart() const { return capture_start_; }
+
+	private:
+		struct Frame
+		{
+			std::uint32_t entry;
+			Ticks start;
+			Ticks child;
+		};
+
+		struct KeyType
+		{
+			const void* key;
+			Kind kind;
+			bool operator==(const KeyType& other) const { return key == other.key && kind == other.kind; }
+		};
+
+		struct KeyHash
+		{
+			std::size_t operator()(const KeyType& k) const noexcept
+			{
+				auto v = reinterpret_cast<std::uintptr_t>(k.key) ^ (static_cast<std::uintptr_t>(k.kind) << 56);
+				v ^= v >> 33;
+				v *= 0xff51afd7ed558ccdULL;
+				v ^= v >> 33;
+				return static_cast<std::size_t>(v);
+			}
+		};
+
+		Ticks Since(Ticks now) const { return now > capture_start_ ? now - capture_start_ : 0; }
+
+		void FinishFrame()
+		{
+			++frames_finished_;
+			interval_total_ += current_.interval;
+			longest_interval_ = (std::max)(longest_interval_, current_.interval);
+			covered_finished_ += current_.covered;
+			cycles_finished_ += current_.thread_cycles;
+
+			if (options_.worst_frames <= 0)
+				return;
+			const auto limit = static_cast<std::size_t>(options_.worst_frames);
+			if (worst_.size() < limit)
+			{
+				worst_.push_back(std::move(current_));
+				current_ = FrameRecord{};
+				current_.events.reserve(1024);
+				return;
+			}
+			const auto smallest = std::min_element(worst_.begin(), worst_.end(),
+				[](const FrameRecord& a, const FrameRecord& b) { return a.interval < b.interval; });
+			if (current_.interval > smallest->interval)
+				std::swap(*smallest, current_);   // the old record's buffer is reused for the next frame
+		}
+
+		Options options_;
+		Ticks capture_start_ = 0;
+		std::vector<Entry> entries_;
+		std::unordered_map<KeyType, std::uint32_t, KeyHash> index_;
+		std::array<Frame, kMaxDepth> stack_{};
+		std::size_t depth_ = 0;
+		std::size_t overflow_depth_ = 0;
+		std::uint64_t overflow_calls_ = 0;
+
+		bool have_frame_ = false;
+		FrameRecord current_;
+		Ticks frame_cycles_start_ = 0;
+		std::vector<FrameRecord> worst_;
+		std::uint64_t frames_finished_ = 0;
+		Ticks interval_total_ = 0;
+		Ticks longest_interval_ = 0;
+		Ticks covered_total_ = 0;
+		Ticks covered_finished_ = 0;
+		Ticks cycles_finished_ = 0;
+		Ticks overhead_ = 0;
+	};
+
+	// ------------------------------------------------------------------------------------------
+	// Reports
+	// ------------------------------------------------------------------------------------------
+
+	struct Report
+	{
+		double seconds = 0.0;             // capture length
+		double ticks_per_ms = 0.0;        // calibration of the tick counter
+		double thread_cpu_percent = -1.0; // game-thread CPU over the whole capture; -1 = not measured
+		double cycles_per_ms = 0.0;       // calibration of the per-frame thread cycles; 0 = same as ticks
+	};
+
+	inline double CyclesPerMs(const Report& report) { return report.cycles_per_ms > 0.0 ? report.cycles_per_ms : report.ticks_per_ms; }
+
+	inline std::string Fixed(double value, int decimals)
+	{
+		char buffer[64];
+		std::snprintf(buffer, sizeof(buffer), "%.*f", decimals, value);
+		return buffer;
+	}
+
+	inline double Ms(Ticks ticks, double ticks_per_ms) { return ticks_per_ms > 0.0 ? static_cast<double>(ticks) / ticks_per_ms : 0.0; }
+
+	// Entry indices sorted by exclusive time, largest first.
+	inline std::vector<std::uint32_t> ByExclusive(const Recorder& recorder)
+	{
+		const auto& entries = recorder.Entries();
+		std::vector<std::uint32_t> order(entries.size());
+		for (std::uint32_t i = 0; i < order.size(); ++i)
+			order[i] = i;
+		std::sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b)
+			{
+				if (entries[a].stat.exclusive != entries[b].stat.exclusive)
+					return entries[a].stat.exclusive > entries[b].stat.exclusive;
+				return a < b;
+			});
+		return order;
+	}
+
+	inline std::string CsvField(const std::string& text)
+	{
+		if (text.find_first_of(",\"\r\n") == std::string::npos)
+			return text;
+		std::string out = "\"";
+		for (char c : text)
+		{
+			if (c == '"')
+				out += '"';
+			out += c;
+		}
+		return out + "\"";
+	}
+
+	// One row per class or function, largest exclusive time first. Per-frame figures are averages
+	// over the frames the capture finished.
+	inline std::string FormatCsv(const Recorder& recorder, const Report& report)
+	{
+		const double frames = (std::max)(1.0, static_cast<double>(recorder.FramesFinished()));
+		std::string out = "kind,name,calls,calls_per_frame,exclusive_ms,exclusive_ms_per_frame,inclusive_ms,inclusive_ms_per_frame,longest_call_ms\n";
+		for (std::uint32_t index : ByExclusive(recorder))
+		{
+			const Entry& e = recorder.Entries()[index];
+			if (e.stat.calls == 0)
+				continue;
+			out += KindName(e.kind);
+			out += ',' + CsvField(e.name);
+			out += ',' + std::to_string(e.stat.calls);
+			out += ',' + Fixed(static_cast<double>(e.stat.calls) / frames, 2);
+			out += ',' + Fixed(Ms(e.stat.exclusive, report.ticks_per_ms), 3);
+			out += ',' + Fixed(Ms(e.stat.exclusive, report.ticks_per_ms) / frames, 4);
+			out += ',' + Fixed(Ms(e.stat.inclusive, report.ticks_per_ms), 3);
+			out += ',' + Fixed(Ms(e.stat.inclusive, report.ticks_per_ms) / frames, 4);
+			out += ',' + Fixed(Ms(e.stat.longest, report.ticks_per_ms), 3);
+			out += '\n';
+		}
+		return out;
+	}
+
+	// Totals by kind, exclusive time.
+	inline std::array<Ticks, static_cast<std::size_t>(Kind::Count)> ExclusiveByKind(const Recorder& recorder)
+	{
+		std::array<Ticks, static_cast<std::size_t>(Kind::Count)> totals{};
+		for (const Entry& e : recorder.Entries())
+			if (e.kind < Kind::Count)
+				totals[static_cast<std::size_t>(e.kind)] += e.stat.exclusive;
+		return totals;
+	}
+
+	// The text for the command reply and the logs.
+	inline std::string FormatSummary(const Recorder& recorder, const Report& report, int top)
+	{
+		const double tpm = report.ticks_per_ms;
+		const std::uint64_t frames = recorder.FramesFinished();
+		const double per = frames > 0 ? 1.0 / static_cast<double>(frames) : 0.0;
+		std::string out = "Profile: " + Fixed(report.seconds, 1) + " s, " + std::to_string(frames) + " frames";
+		if (frames > 0)
+		{
+			const double avg_interval = Ms(recorder.IntervalTotal(), tpm) * per;
+			out += " (" + Fixed(avg_interval > 0 ? 1000.0 / avg_interval : 0.0, 1) + " per second), frame avg "
+				+ Fixed(avg_interval, 2) + " ms, longest " + Fixed(Ms(recorder.LongestInterval(), tpm), 1) + " ms";
+		}
+		out += "\n";
+		if (report.thread_cpu_percent >= 0.0)
+			out += "Game thread CPU: " + Fixed(report.thread_cpu_percent, 1) + "% of one core";
+		if (frames > 0)
+		{
+			const double covered = Ms(recorder.CoveredInFinishedFrames(), tpm) * per;
+			out += std::string(report.thread_cpu_percent >= 0.0 ? "; " : "") + "timed work " + Fixed(covered, 2) + " ms per frame";
+			if (recorder.CyclesInFinishedFrames() > 0)
+			{
+				const double cpu = Ms(recorder.CyclesInFinishedFrames(), CyclesPerMs(report)) * per;
+				out += " of " + Fixed(cpu, 2) + " ms CPU per frame (" + Fixed(cpu > 0 ? 100.0 * covered / cpu : 0.0, 0)
+					+ "% accounted for; the rest is engine work outside the timed calls)";
+			}
+		}
+		out += "\n";
+
+		const auto kinds = ExclusiveByKind(recorder);
+		out += "By kind (ms per frame):";
+		for (std::size_t k = 0; k < kinds.size(); ++k)
+			if (kinds[k] > 0)
+				out += std::string(" ") + KindName(static_cast<Kind>(k)) + " " + Fixed(Ms(kinds[k], tpm) * per, 3);
+		out += "\n";
+
+		out += "Top by exclusive time (ms per frame, calls per frame, longest call ms):\n";
+		int shown = 0;
+		for (std::uint32_t index : ByExclusive(recorder))
+		{
+			if (shown >= top)
+				break;
+			const Entry& e = recorder.Entries()[index];
+			if (e.stat.calls == 0)
+				continue;
+			++shown;
+			out += "  " + Fixed(Ms(e.stat.exclusive, tpm) * per, 3) + "  " + Fixed(static_cast<double>(e.stat.calls) * per, 1)
+				+ "  " + Fixed(Ms(e.stat.longest, tpm), 2) + "  " + KindName(e.kind) + " " + e.name + "\n";
+		}
+		if (recorder.Overhead() > 0)
+			out += "Profiler naming overhead (excluded): " + Fixed(Ms(recorder.Overhead(), tpm), 1) + " ms\n";
+		if (recorder.OverflowCalls() > 0)
+			out += "Calls nested deeper than " + std::to_string(Recorder::kMaxDepth) + " (counted in their parent): "
+				+ std::to_string(recorder.OverflowCalls()) + "\n";
+		return out;
+	}
+
+	// Chrome trace (JSON object format) of the slowest frames: one track with a bar per frame and one
+	// with the timed calls, at their real times. Opens in https://ui.perfetto.dev or chrome://tracing.
+	inline nlohmann::json ChromeTrace(const Recorder& recorder, const Report& report)
+	{
+		const double ticks_per_us = report.ticks_per_ms / 1000.0;
+		auto us = [&](Ticks t) { return ticks_per_us > 0.0 ? static_cast<double>(t) / ticks_per_us : 0.0; };
+
+		nlohmann::json events = nlohmann::json::array();
+		events.push_back({ { "name", "thread_name" }, { "ph", "M" }, { "pid", 1 }, { "tid", 1 }, { "args", { { "name", "Slowest frames" } } } });
+		events.push_back({ { "name", "thread_name" }, { "ph", "M" }, { "pid", 1 }, { "tid", 2 }, { "args", { { "name", "Game thread (timed calls)" } } } });
+		events.push_back({ { "name", "process_name" }, { "ph", "M" }, { "pid", 1 }, { "args", { { "name", "ServerPerformance profile" } } } });
+
+		std::vector<const FrameRecord*> frames;
+		for (const FrameRecord& f : recorder.WorstFrames())
+			frames.push_back(&f);
+		std::sort(frames.begin(), frames.end(), [](const FrameRecord* a, const FrameRecord* b) { return a->start < b->start; });
+
+		const auto& entries = recorder.Entries();
+		for (const FrameRecord* f : frames)
+		{
+			nlohmann::json args = {
+				{ "frame", f->number },
+				{ "frame_ms", Ms(f->interval, report.ticks_per_ms) },
+				{ "timed_ms", Ms(f->covered, report.ticks_per_ms) },
+			};
+			if (f->thread_cycles > 0)
+				args["cpu_ms"] = Ms(f->thread_cycles, CyclesPerMs(report));
+			if (f->events_truncated)
+				args["note"] = "more calls than the per-frame limit; the rest are left out";
+			events.push_back({ { "name", "Frame " + std::to_string(f->number) + " (" + Fixed(Ms(f->interval, report.ticks_per_ms), 1) + " ms)" },
+				{ "cat", "Frame" }, { "ph", "X" }, { "pid", 1 }, { "tid", 1 },
+				{ "ts", us(f->start) }, { "dur", us(f->interval) }, { "args", args } });
+
+			for (const TraceEvent& e : f->events)
+			{
+				const Entry& entry = entries[e.entry];
+				events.push_back({ { "name", entry.name }, { "cat", KindName(entry.kind) }, { "ph", "X" }, { "pid", 1 }, { "tid", 2 },
+					{ "ts", us(e.start) }, { "dur", us(e.duration) } });
+			}
+		}
+		return { { "traceEvents", std::move(events) }, { "displayTimeUnit", "ms" } };
+	}
+} // namespace Prof

@@ -1,4 +1,4 @@
-// Stand-alone tests for src/PerfLogic.h. No game, server API DLL or Windows needed.
+// Stand-alone tests for src/PerfLogic.h and src/ProfileLogic.h. No game, server API DLL or Windows needed.
 //
 // Build and run from the project folder (any C++20 compiler):
 //   cl /std:c++20 /EHsc /I extern\AsaApi\AsaApi\Core\Public /I src tests\logic_tests.cpp && logic_tests.exe configs\config.json
@@ -16,6 +16,7 @@
 #include <string>
 
 #include "PerfLogic.h"
+#include "ProfileLogic.h"
 
 using namespace Perf;
 
@@ -339,6 +340,122 @@ static void TestStatsText()
 }
 
 // Expectations for configs/config.json and configs/config.commented.json (same values).
+static void TestProfilerSettings()
+{
+	const Settings d = Parse("{}");
+	CHECK(d.profiler && d.profiler_default_seconds == 60 && d.profiler_max_seconds == 600);
+	CHECK(d.profiler_events && d.profiler_worst_frames == 10 && d.profiler_trace_min_us == 50 && d.profiler_summary_top == 15);
+
+	const Settings s = Parse(R"({ "Profiler": { "Enabled": false, "DefaultCapture_Seconds": 30, "MaxCapture_Seconds": 120,
+		"TimeBlueprintEvents": false, "TraceSlowestFrames": 0, "TraceMinCall_Microseconds": 10, "SummaryRows": 5 } })");
+	CHECK(!s.profiler && s.profiler_default_seconds == 30 && s.profiler_max_seconds == 120);
+	CHECK(!s.profiler_events && s.profiler_worst_frames == 0 && s.profiler_trace_min_us == 10 && s.profiler_summary_top == 5);
+	CHECK(s.warnings.empty());
+
+	const Settings c = Parse(R"({ "Profiler": { "DefaultCapture_Seconds": 900, "MaxCapture_Seconds": 300 } })");
+	CHECK(c.profiler_default_seconds == 300 && HasWarning(c, "DefaultCapture_Seconds"));
+	CHECK(HasWarning(Parse(R"({ "Profiler": 5 })"), "Profiler must be an object"));
+	CHECK(!HasWarning(Parse(R"({ "Profiler": {} })"), "unknown setting"));
+}
+
+static void TestRecorder()
+{
+	using namespace Prof;
+	int a_key = 0, b_key = 0, c_key = 0;
+	Options options;
+	options.worst_frames = 2;
+	options.min_trace_event_ticks = 5;
+	Recorder r(options, 1000);
+
+	bool created = false;
+	const auto a = r.Index(Kind::ActorTick, &a_key, created);
+	CHECK(created);
+	r.SetName(a, "/Game/A.A_C");
+	CHECK(r.Index(Kind::ActorTick, &a_key, created) == a && !created);
+	CHECK(r.Index(Kind::Event, &a_key, created) != a && created);   // same key, other kind: other entry
+	const auto b = r.Index(Kind::Event, &b_key, created);
+	const auto c = r.Index(Kind::Replication, &c_key, created);
+	CHECK(r.Entries()[c].name == "Replication");
+
+	// Frame 1: A [0,100] contains B [10,30]; overhead 4 inside A; then C [100,103] (too short to trace).
+	r.BeginFrame(1, 1000, 500);
+	r.Push(a, 1000);
+	r.Push(b, 1010);
+	r.Pop(1030);
+	r.AddOverhead(4);
+	r.Pop(1100);
+	r.Push(c, 1100);
+	r.Pop(1103);
+	CHECK(r.Depth() == 0);
+	const Stat& sa = r.Entries()[a].stat;
+	const Stat& sb = r.Entries()[b].stat;
+	CHECK(sa.calls == 1 && sa.inclusive == 100 && sa.exclusive == 76 && sa.longest == 100);
+	CHECK(sb.calls == 1 && sb.inclusive == 20 && sb.exclusive == 20);
+	CHECK(r.Overhead() == 4);
+	CHECK(r.CoveredTotal() == 103);
+
+	// Frames 2 and 3, short and long; frame 1 lasted 200.
+	r.BeginFrame(2, 1200, 600);
+	r.Push(a, 1200); r.Pop(1210);
+	r.BeginFrame(3, 1250, 650);
+	r.Push(a, 1250); r.Pop(1260);
+	r.BeginFrame(4, 1600, 900);
+	CHECK(r.FramesFinished() == 3);
+	CHECK(r.IntervalTotal() == 200 + 50 + 350);
+	CHECK(r.LongestInterval() == 350);
+	CHECK(r.CyclesInFinishedFrames() == 100 + 50 + 250);
+
+	// The two slowest (frames 1 and 3) are kept, with their calls.
+	CHECK(r.WorstFrames().size() == 2);
+	bool have1 = false, have3 = false;
+	for (const FrameRecord& f : r.WorstFrames())
+	{
+		if (f.number == 1) { have1 = true; CHECK(f.interval == 200 && f.covered == 103 && f.events.size() == 2 && f.start == 0); }
+		if (f.number == 3) { have3 = true; CHECK(f.interval == 350 && f.events.size() == 1); }
+	}
+	CHECK(have1 && have3);
+
+	// Deeper than the stack: counted in the parent, the pops still match.
+	Recorder deep(Options{}, 0);
+	const auto d = deep.Index(Kind::Event, &a_key, created);
+	for (std::size_t i = 0; i < Recorder::kMaxDepth + 3; ++i)
+		deep.Push(d, i);
+	for (std::size_t i = 0; i < Recorder::kMaxDepth + 3; ++i)
+		deep.Pop(1000);
+	CHECK(deep.Depth() == 0 && deep.OverflowCalls() == 3);
+	CHECK(deep.Entries()[d].stat.calls == Recorder::kMaxDepth);
+	deep.Pop(2000);   // unmatched: ignored
+	CHECK(deep.Entries()[d].stat.calls == Recorder::kMaxDepth);
+
+	// Reports. 10 ticks per ms.
+	Report report;
+	report.seconds = 1.0;
+	report.ticks_per_ms = 10.0;
+	report.thread_cpu_percent = 97.5;
+	const std::string csv = FormatCsv(r, report);
+	CHECK(csv.rfind("kind,name,calls,", 0) == 0);
+	CHECK(csv.find("\nActorTick,/Game/A.A_C,3,") != std::string::npos);
+	CHECK(csv.find("ActorTick") < csv.find("Event"));   // largest exclusive first
+	CHECK(CsvField("a,b \"c\"") == "\"a,b \"\"c\"\"\"");
+
+	const std::string summary = FormatSummary(r, report, 2);
+	CHECK(summary.find("3 frames") != std::string::npos);
+	CHECK(summary.find("Game thread CPU: 97.5%") != std::string::npos);
+	CHECK(summary.find("ActorTick /Game/A.A_C") != std::string::npos);
+	CHECK(summary.find("Profiler naming overhead") != std::string::npos);
+
+	const nlohmann::json trace = ChromeTrace(r, report);
+	CHECK(trace.contains("traceEvents") && trace["traceEvents"].is_array());
+	int frames = 0, calls = 0;
+	for (const auto& e : trace["traceEvents"])
+	{
+		if (e.value("cat", "") == "Frame") ++frames;
+		else if (e.value("ph", "") == "X") ++calls;
+	}
+	CHECK(frames == 2 && calls == 3);
+	CHECK(Near(trace["traceEvents"][3]["dur"].get<double>(), 20000.0));   // frame 1: 200 ticks = 20 ms = 20000 us
+}
+
 static void CheckShipped(const Settings& s)
 {
 	CHECK(s.warnings.empty());
@@ -377,6 +494,8 @@ static void CheckShipped(const Settings& s)
 	CHECK(s.stats_seconds == 300 && !s.stats_to_api_log && s.count_actors && s.network);
 	CHECK(Near(s.hitch_threshold, 25.0));
 	CHECK(s.stats_log_max_mb == 5 && s.stats_log_files == 3);
+	CHECK(s.profiler && s.profiler_default_seconds == 60 && s.profiler_max_seconds == 600);
+	CHECK(s.profiler_events && s.profiler_worst_frames == 10 && s.profiler_trace_min_us == 50 && s.profiler_summary_top == 15);
 }
 
 int main(int argc, char** argv)
@@ -393,6 +512,8 @@ int main(int argc, char** argv)
 	TestTickWindow();
 	TestNetWindow();
 	TestStatsText();
+	TestProfilerSettings();
+	TestRecorder();
 
 	if (argc > 1)
 	{

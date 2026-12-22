@@ -17,9 +17,14 @@
 //   * Stats: real server tick rate (from the engine's frame counter), UObject counts, dino and
 //     structure counts, memory, and network totals sampled from every player connection (bandwidth,
 //     ping, packet loss, bandwidth-limited share), on demand and as a line in a rotating stats log.
+//   * Profiler (ServerPerformance.Profile): times actor and component ticks by class, Blueprint
+//     events by function, replication, garbage collection, navigation and tickable objects on the
+//     game thread for a set time, then writes a summary, a CSV and a trace of the slowest frames
+//     (Profiler.h, ProfileLogic.h).
 //
-// There are no gameplay hooks. Everything runs from the server API's one-second timer and the
-// RCON / admin console commands, all on the game thread.
+// The profiler's hooks are the only hooks, and they exist only while a capture runs. Everything
+// else runs from the server API's one-second timer and the RCON / admin console commands, all on
+// the game thread.
 
 #include "API/ARK/Ark.h"
 #include "Logger/spdlog/async_logger.h"
@@ -38,6 +43,7 @@
 #include "EngineBridge.h"
 #include "PerfLogic.h"
 #include "PluginGuards.h"
+#include "Profiler.h"
 
 // The SDK declares this virtual member. The implementation lives in the game executable.
 void FOutputDevice::SerializeRecord(const UE::FLogRecord& record)
@@ -645,6 +651,34 @@ namespace
 	}
 
 	// ------------------------------------------------------------------------------------------
+	// Profiler
+	// ------------------------------------------------------------------------------------------
+
+	bool g_profiler_available = false;   // its offsets were checked when the plugin loaded
+	std::unique_ptr<Profiler::Capture> g_capture;   // reset in Plugin_Unload
+
+	std::string ProfilesDir()
+	{
+		return PluginDir() + "/Profiles";
+	}
+
+	// Ends the running capture: removes its hooks and writes the reports.
+	void FinishCapture()
+	{
+		std::unique_ptr<Profiler::Capture> capture = std::move(g_capture);
+		if (!capture)
+			return;
+		const Profiler::Result result = capture->Finish(ProfilesDir());
+		capture.reset();
+
+		ReportImportant(result.summary);
+		for (const std::string& file : result.files)
+			ReportImportant("Profile written: " + file);
+		for (const std::string& problem : result.problems)
+			Log::GetLog()->error("Profile: {}", problem);
+	}
+
+	// ------------------------------------------------------------------------------------------
 	// Timer
 	// ------------------------------------------------------------------------------------------
 
@@ -654,6 +688,9 @@ namespace
 		try
 		{
 			SampleTickRate();
+
+			if (g_capture && g_capture->Due())
+				FinishCapture();
 
 			if (!g_settings_loaded || AsaApi::GetApiUtils().GetWorld() == nullptr)
 				return;
@@ -818,6 +855,56 @@ namespace
 		return out;
 	}
 
+	std::string CmdProfile(const std::vector<std::string>& args)
+	{
+		const std::string mode = args.size() > 1 ? Perf::Lower(args[1]) : std::string();
+		if (mode == "status")
+		{
+			if (!g_capture)
+				return PROJECT_NAME ": no profile capture is running";
+			return PROJECT_NAME ": profiling, " + Perf::FormatNumber(std::floor(g_capture->Elapsed())) + " of "
+				+ std::to_string(g_capture->Seconds()) + " s, " + std::to_string(g_capture->FramesSoFar()) + " frames so far";
+		}
+		if (mode == "stop")
+		{
+			if (!g_capture)
+				return PROJECT_NAME ": no profile capture is running";
+			FinishCapture();
+			return PROJECT_NAME ": capture stopped. The summary is in the API log; the reports are in ArkApi/Plugins/" PROJECT_NAME "/Profiles";
+		}
+
+		if (!g_settings.profiler)
+			return PROJECT_NAME ": the profiler is turned off (Profiler.Enabled in config.json)";
+		if (!g_profiler_available)
+			return PROJECT_NAME ": the profiler was turned on after the plugin loaded; reload the plugin itself (not only its config) to use it";
+		if (g_capture)
+			return PROJECT_NAME ": a capture is already running (" PROJECT_NAME ".Profile status / stop)";
+		if (!g_world_ready)
+			return PROJECT_NAME ": the world isn't loaded yet";
+
+		int seconds = g_settings.profiler_default_seconds;
+		if (!mode.empty())
+		{
+			const std::optional<double> number = Perf::ParseNumber(mode);
+			if (!number || *number < 1.0 || *number != std::floor(*number))
+				return "Usage: " PROJECT_NAME ".Profile [seconds|status|stop]";
+			seconds = static_cast<int>((std::min)(*number, static_cast<double>(g_settings.profiler_max_seconds)));
+		}
+
+		try
+		{
+			g_capture = std::make_unique<Profiler::Capture>(g_settings, seconds);
+		}
+		catch (const std::exception& error)
+		{
+			Log::GetLog()->error("Profile: could not start: {}", error.what());
+			return PROJECT_NAME ": could not start the profiler: " + std::string(error.what());
+		}
+		ReportImportant("Profile: capture started for " + std::to_string(seconds) + " s");
+		return PROJECT_NAME ": profiling the game thread for " + std::to_string(seconds) + " s. The summary goes to the API log "
+			"when it ends; " PROJECT_NAME ".Profile stop ends it early";
+	}
+
 	using Handler = std::string(*)(const std::vector<std::string>&);
 	struct CommandEntry
 	{
@@ -831,6 +918,7 @@ namespace
 		{ PROJECT_NAME ".TrimMemory", &CmdTrimMemory },
 		{ PROJECT_NAME ".CVar", &CmdCVar },
 		{ PROJECT_NAME ".CVars", &CmdCVars },
+		{ PROJECT_NAME ".Profile", &CmdProfile },
 	};
 
 	std::string Run(const FString* command_line)
@@ -897,6 +985,14 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 		Log::GetLog()->error("Nothing is changed until config.json is fixed and " PROJECT_NAME ".Reload is run");
 	}
 
+	// The profiler's offsets are checked only when it is on, so a game update that breaks it can be
+	// worked around by turning it off instead of losing the whole plugin.
+	if (g_settings.profiler)
+	{
+		Profiler::RequireSymbols();
+		g_profiler_available = true;
+	}
+
 	for (const CommandEntry& command : kCommands)
 	{
 		g_registrations.push_back(PluginGuards::ConsoleCommand(command.name, &OnConsole));
@@ -912,6 +1008,8 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 	if (!std::exchange(g_initialized, false))
 		return;
 	g_registrations.clear(); // removes the commands and the timer
+	g_capture.reset();       // a running capture is dropped: its hooks are removed, nothing is written
+	g_profiler_available = false;
 
 	try
 	{

@@ -389,9 +389,10 @@ logic_tests.exe configs\config.commented.json --shipped
 | `src\Main.cpp` | Timer, console-variable apply/reapply/restore, timed GC, structure pass, stats, commands. |
 | `src\EngineBridge.h` | Engine access for ArkServerApi: running console commands and capturing their output, the purge-interval engine setting, GC requests, frame counter, UObject array, process memory, and the per-feature symbol check. |
 | `src\PerfLogic.h` | Config parsing, name/value checks, reply parsing, tick-rate window, stats text. No game dependencies. |
+| `src\ProfileLogic.h` | The game-thread profiler's counting and reports, shared with the ASA build. The profiler itself (`ServerPerformance.Profile`) is ASA-only for now, so this build doesn't use it, and a `Profiler` section in `config.json` is accepted and ignored. |
 | `configs\config.json` | Default configuration. |
 | `configs\config.commented.json` | The same configuration with every setting explained. Not read by the plugin. |
 | `configs\PluginInfo.json` | Plugin metadata read by ArkServerApi. |
 | `..\THIRD-PARTY-NOTICES.md` | License notices for nlohmann/json, spdlog and the fmt copy bundled with spdlog, compiled into the DLL. Copied into the build output. |
-| `tests\logic_tests.cpp` | Stand-alone tests for `PerfLogic.h` and the shipped config. |
+| `tests\logic_tests.cpp` | Stand-alone tests for `PerfLogic.h`, `ProfileLogic.h` and the shipped config. |
 | `extern\AseApi` | AseApi submodule the plugin builds against. |

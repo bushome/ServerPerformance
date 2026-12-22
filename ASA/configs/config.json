@@ -39,5 +39,14 @@
     "HitchThreshold_TicksPerSecond": 25,
     "LogFileMaxSize_MB": 5,
     "LogFilesKept": 3
+  },
+  "Profiler": {
+    "Enabled": true,
+    "DefaultCapture_Seconds": 60,
+    "MaxCapture_Seconds": 600,
+    "TimeBlueprintEvents": true,
+    "TraceSlowestFrames": 10,
+    "TraceMinCall_Microseconds": 50,
+    "SummaryRows": 15
   }
 }

@@ -7,8 +7,9 @@ collections** on a schedule, can lower how often **structures replicate**, and r
 
 ## How it works
 
-There are no gameplay hooks. Everything runs from AsaApi's one-second timer and the commands, on the
-game thread.
+Apart from the profiler, there are no hooks. Everything runs from AsaApi's one-second timer and the
+commands, on the game thread. The profiler hooks a few engine functions only while a capture runs
+(see [Profiler](#profiler)).
 
 - **Console variables.** Once the server has a world loaded, each entry under `ConsoleVariables` is set
   through the engine's own console-command handling. The plugin then reads the variable back and logs one
@@ -294,6 +295,69 @@ line in `ServerPerformance.Stats` shows whether players are hitting their limit 
 | `LogFileMaxSize_MB` | `5` | Size at which the stats log starts a new file. |
 | `LogFilesKept` | `3` | Old stats log files kept. |
 
+### Profiler
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `Enabled` | `true` | `false`: `ServerPerformance.Profile` refuses to start, and the profiler's engine functions aren't looked up when the plugin loads, so a game update that moves one can't stop the plugin loading. Turning it back on needs the plugin reloaded, not only its config. |
+| `DefaultCapture_Seconds` | `60` | Capture length when the command gives none. 5 to 3600. |
+| `MaxCapture_Seconds` | `600` | Longest capture the command accepts. 5 to 3600. |
+| `TimeBlueprintEvents` | `true` | Also time `UObject::ProcessEvent`, where Blueprint events (ReceiveTick, timers, custom events) and RPCs run. This is what names mod Blueprints. It is the busiest hook, so `false` lowers the overhead. |
+| `TraceSlowestFrames` | `10` | Slowest frames written to the trace file with every timed call in them. `0` = no trace file. |
+| `TraceMinCall_Microseconds` | `50` | Shortest call written to the trace. Shorter calls still count in the summary and the CSV. |
+| `SummaryRows` | `15` | Rows in the summary's top list. The CSV always has every row. |
+
+## Profiler
+
+`ServerPerformance.Profile [seconds]` times the game thread for that long (default
+`DefaultCapture_Seconds`). It is meant for questions Unreal Insights would answer, on a server build
+that has Insights' tracing compiled out: what is the game thread spending its frames on?
+
+**What is timed.** Only calls on the game thread, each with its inclusive time (the call and
+everything inside it) and exclusive time (minus the timed calls inside it):
+
+| Kind | Hooked function | Grouped by |
+|---|---|---|
+| `ActorTick` | `FActorTickFunction::ExecuteTick` | the actor's class (`/Game/Mods/.../BP_Thing.BP_Thing_C`) |
+| `ComponentTick` | `FActorComponentTickFunction::ExecuteTick` | the component's class |
+| `Event` | `UObject::ProcessEvent` (if `TimeBlueprintEvents`) | the function (`.../BP_Thing_C:ReceiveTick`) |
+| `Replication` | `UNetDriver::ServerReplicateActors` | - |
+| `GarbageCollect` | `CollectGarbage` | - |
+| `GarbagePurge` | `IncrementalPurgeGarbage` | - |
+| `Navigation` | `UNavigationSystemV1::Tick` | - |
+| `Tickables` | `FTickableGameObject::TickObjects` | - |
+
+A Blueprint calling another Blueprint function stays inside the event that started it, so a heavy
+graph shows up as its event (often `ReceiveTick` or a timer), with the class path naming the mod.
+Plugin code shows up as time inside whatever engine function it hooks, or as engine work outside the
+timed calls.
+
+**What you get.** When the capture ends (or `ServerPerformance.Profile stop`), the summary goes to
+the API log and the stats log, and three files go to `ArkApi/Plugins/ServerPerformance/Profiles`:
+
+- `Profile_<time>_UTC.txt`: the summary. Frames and their average and longest length, the game
+  thread's CPU use over the capture (100% = one core flat out), how much of each frame's CPU the timed
+  calls account for, totals by kind, and the top classes and functions by exclusive time.
+- `Profile_<time>_UTC.csv`: every class and function timed, with calls, exclusive and inclusive
+  time (total and per frame) and its longest single call.
+- `Profile_<time>_UTC_slowest_frames.json`: the slowest frames with every timed call in them at
+  its real time, as a Chrome trace. Open it at https://ui.perfetto.dev (drag the file in) for an
+  Insights-like timeline.
+
+Reading it: if the timed calls account for most of the CPU per frame, the top of the list is the
+answer. If they account for little while CPU is near 100%, the time is in engine work that isn't
+hooked (or in a plugin's own hook), which narrows where to look next.
+
+**Cost.** Nothing is hooked between captures. During one, every timed call costs a little extra
+(a clock read and a table lookup), and the first call of each new class or function also looks up its
+name, which is timed and reported as overhead rather than charged to the call. Expect the server to
+run slightly slower while profiling. Writing the files at the end takes a moment on the game thread.
+
+**Unloading.** A running capture is dropped (hooks removed, nothing written) when the plugin is
+unloaded or hot-reloaded through the API. Don't unload the plugin with an in-game console command
+while a capture is running: that command itself runs inside one of the timed functions. RCON and the
+file-drop reload are fine.
+
 ## Commands
 
 All on RCON, or in the in-game console as an admin (`cheat ServerPerformance.Stats`).
@@ -308,6 +372,9 @@ All on RCON, or in the in-game console as an admin (`cheat ServerPerformance.Sta
 | `ServerPerformance.CVars` | Each configured variable: wanted value, engine value, status (`applied`, `rejected`, `not found`), the value it had before, and the engine's reason if refused. |
 | `ServerPerformance.ForceGC [full\|quick]` | Requests a collection now (default: `FullPurge` from the config). 2 minutes later a `Memory release (command)` line in the API log and stats log shows private memory before and after. |
 | `ServerPerformance.TrimMemory` | Has the engine's memory allocator hand its cached free memory back to Windows straight away (no collection), and replies with private memory and working set before and after. For testing whether the trim alone frees memory. |
+| `ServerPerformance.Profile [seconds]` | Starts a [profiler](#profiler) capture for that many seconds (default `DefaultCapture_Seconds`, at most `MaxCapture_Seconds`). |
+| `ServerPerformance.Profile status` | Seconds elapsed and frames recorded so far. |
+| `ServerPerformance.Profile stop` | Ends the capture now and writes its reports. |
 | `ServerPerformance.Reload` | Re-reads `config.json`. If the file has a mistake, the old settings stay and the error is reported. Variables removed from the config go back to their earlier values. |
 
 **Tuning a variable:** read it with `ServerPerformance.CVar <name>`, set a trial value with
@@ -351,7 +418,8 @@ a while under normal load, and put the value you settle on in `config.json`.
 ## Tests
 
 `tests\logic_tests.cpp` covers config parsing and warnings, console-variable name and value checks, reading
-the engine's replies, value comparison, tick-rate, hitch and network sampling and the stats text. It needs no game and no
+the engine's replies, value comparison, tick-rate, hitch and network sampling, the stats text, and the
+profiler's counting (nesting, exclusive time, frames, slowest-frame selection) and reports. It needs no game and no
 Windows. From a Visual Studio developer prompt in this folder:
 
 ```
@@ -377,10 +445,12 @@ logic_tests.exe configs\config.commented.json --shipped
 | `src\Main.cpp` | Timer, console-variable apply/reapply/restore, timed GC, structure pass, stats, commands. |
 | `src\EngineBridge.h` | Engine access for AsaApi: running console commands and capturing their output, GC requests, frame counter, UObject array, process memory, and the load-time symbol check. |
 | `src\PerfLogic.h` | Config parsing, name/value checks, reply parsing, tick-rate window, stats text. No game dependencies. |
+| `src\Profiler.h` | The profiler's hooks, game-thread filter and capture (installs the hooks, removes them, writes the reports). |
+| `src\ProfileLogic.h` | The profiler's counting and its summary, CSV and trace output. No game dependencies. |
 | `configs\config.json` | Default configuration. |
 | `configs\config.commented.json` | The same configuration with every setting explained. Not read by the plugin. |
 | `configs\PluginInfo.json` | Plugin metadata read by AsaApi. |
 | `..\THIRD-PARTY-NOTICES.md` | License notices for nlohmann/json, spdlog and the fmt copy bundled with spdlog, compiled into the DLL. Copied into the build output. |
-| `tests\logic_tests.cpp` | Stand-alone tests for `PerfLogic.h` and the shipped config. |
+| `tests\logic_tests.cpp` | Stand-alone tests for `PerfLogic.h`, `ProfileLogic.h` and the shipped config. |
 | `vcpkg.json` | vcpkg manifest (fmt). |
 | `extern\AsaApi` | AsaApi submodule the plugin builds against. |

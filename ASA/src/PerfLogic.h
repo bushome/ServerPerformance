@@ -242,6 +242,15 @@ namespace Perf
 		int stats_log_max_mb = 5;
 		int stats_log_files = 3;
 
+		// Profiler (ServerPerformance.Profile). Its hooks exist only while a capture runs.
+		bool profiler = true;
+		int profiler_default_seconds = 60;
+		int profiler_max_seconds = 600;
+		bool profiler_events = true;          // also time UObject::ProcessEvent (Blueprint events, RPCs)
+		int profiler_worst_frames = 10;       // slowest frames written to the trace with every call
+		int profiler_trace_min_us = 50;       // calls shorter than this are left out of the trace
+		int profiler_summary_top = 15;        // rows in the summary
+
 		std::vector<std::string> warnings;
 	};
 
@@ -425,9 +434,24 @@ namespace Perf
 		ReadInt(stats, "LogFileMaxSize_MB", s.stats_log_max_mb, 1, 1024, "Stats.", w);
 		ReadInt(stats, "LogFilesKept", s.stats_log_files, 1, 50, "Stats.", w);
 
+		const nlohmann::json& prof = Section(root, "Profiler", w);
+		ReadBool(prof, "Enabled", s.profiler, "Profiler.", w);
+		ReadInt(prof, "DefaultCapture_Seconds", s.profiler_default_seconds, 5, 3600, "Profiler.", w);
+		ReadInt(prof, "MaxCapture_Seconds", s.profiler_max_seconds, 5, 3600, "Profiler.", w);
+		ReadBool(prof, "TimeBlueprintEvents", s.profiler_events, "Profiler.", w);
+		ReadInt(prof, "TraceSlowestFrames", s.profiler_worst_frames, 0, 100, "Profiler.", w);
+		ReadInt(prof, "TraceMinCall_Microseconds", s.profiler_trace_min_us, 0, 1000000, "Profiler.", w);
+		ReadInt(prof, "SummaryRows", s.profiler_summary_top, 1, 200, "Profiler.", w);
+		if (s.profiler_default_seconds > s.profiler_max_seconds)
+		{
+			w.push_back("Profiler.DefaultCapture_Seconds is above MaxCapture_Seconds; using "
+				+ std::to_string(s.profiler_max_seconds) + " for both");
+			s.profiler_default_seconds = s.profiler_max_seconds;
+		}
+
 		// Anything else at the top level is probably a typo.
 		static const char* known[] = { "GarbageCollection", "ConsoleVariables", "ConsoleVariables_Reapply_Seconds",
-			"Structures", "Stats" };
+			"Structures", "Stats", "Profiler" };
 		for (auto it = root.begin(); it != root.end(); ++it)
 		{
 			if (std::find_if(std::begin(known), std::end(known), [&](const char* k) { return it.key() == k; }) == std::end(known))

@@ -1,0 +1,419 @@
+#pragma once
+
+// ASA (AsaApi) side of the game-thread profiler (ServerPerformance.Profile).
+//
+// While a capture runs, a handful of engine functions are hooked and every call to them on the game
+// thread is timed: actor and component ticks (grouped by class), UObject::ProcessEvent (Blueprint
+// events and RPCs, grouped by function), replication, garbage collection and purging, the navigation
+// system and tickable objects. The counting itself is in ProfileLogic.h.
+//
+// The hooks exist only during a capture: Capture installs them when it is made and its HookGuards
+// remove them when it finishes or is destroyed. Between captures this file costs nothing.
+//
+// None of the hooked functions is on the call stack of AsaApi's one-second timer, which is where
+// captures end and where hot reload unloads plugins. ProcessEvent is on the stack of an admin
+// command typed in the game's console, so a capture stopped from there returns through a detour
+// that is no longer hooked; the detours handle that (see Scope). What they cannot survive is the
+// plugin being unloaded from inside one of them, so don't unload it with an in-game console command
+// while a capture is running (RCON, the API's file-drop reload and a finished capture are fine).
+
+#include "API/ARK/Ark.h"
+
+#include <intrin.h>
+
+#include <chrono>
+#include <cstdint>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "PerfLogic.h"
+#include "PluginGuards.h"
+#include "ProfileLogic.h"
+
+namespace Profiler
+{
+	// --------------------------------------------------------------------------------------------
+	// Offsets. Touched in Plugin_Init when the profiler is enabled, so a game update that removes
+	// one makes the plugin refuse to load instead of stopping the server when a capture starts.
+	// --------------------------------------------------------------------------------------------
+
+	inline constexpr const char* kActorTick = "FActorTickFunction.ExecuteTick(float,ELevelTick,ENamedThreads::Type,TRefCountPtr<FBaseGraphTask>&)";
+	inline constexpr const char* kComponentTick = "FActorComponentTickFunction.ExecuteTick(float,ELevelTick,ENamedThreads::Type,TRefCountPtr<FBaseGraphTask>&)";
+	inline constexpr const char* kProcessEvent = "UObject.ProcessEvent(UFunction*,void*)";
+	inline constexpr const char* kReplicate = "UNetDriver.ServerReplicateActors(float)";
+	inline constexpr const char* kCollect = "Global.CollectGarbage(EObjectFlags,bool)";
+	inline constexpr const char* kPurge = "Global.IncrementalPurgeGarbage(bool,double)";
+	inline constexpr const char* kNavigation = "UNavigationSystemV1.Tick(float)";
+	inline constexpr const char* kTickables = "FTickableGameObject.TickObjects(UWorld*,ELevelTick,bool,float)";
+
+	inline constexpr const char* kFunctions[] = {
+		kActorTick, kComponentTick, kProcessEvent, kReplicate, kCollect, kPurge, kNavigation, kTickables,
+		"UObjectBaseUtility.GetPathName(UObject*,FString&)",
+	};
+	inline constexpr const char* kData[] = {
+		"Global.GFrameCounter",
+		"Global.GGameThreadId",
+	};
+	inline constexpr const char* kFields[] = {
+		"FActorTickFunction.Target",
+		"FActorComponentTickFunction.Target",
+		"UObjectBase.ClassPrivate",
+	};
+
+	inline void RequireSymbols()
+	{
+		for (const char* name : kFunctions)
+			(void)GetAddress(std::string(name));
+		for (const char* name : kData)
+			(void)GetDataAddress(std::string(name));
+		for (const char* name : kFields)
+			(void)GetAddress(static_cast<const void*>(nullptr), std::string(name));
+	}
+
+	namespace Detail
+	{
+		// Set by Capture while it records; read and written on the game thread only. The detours
+		// check g_recorder and the game-thread ID before touching anything.
+		inline Prof::Recorder* g_recorder = nullptr;
+		inline std::uint64_t g_generation = 1;   // bumped when a capture stops; 0 means "not recorded"
+		inline DWORD g_game_thread = 0;
+		inline const std::uint64_t* g_frame_counter = nullptr;
+		inline DWORD64 g_actor_target = 0;       // field offsets, looked up once per capture
+		inline DWORD64 g_component_target = 0;
+		inline DWORD64 g_class = 0;
+
+		inline Prof::Ticks Now() { return __rdtsc(); }
+
+		// Game thread first: other threads never read the profiler's state.
+		inline bool Recording() { return GetCurrentThreadId() == g_game_thread && g_recorder != nullptr; }
+
+		inline Prof::Ticks ThreadCycles()
+		{
+			ULONG64 cycles = 0;
+			return QueryThreadCycleTime(GetCurrentThread(), &cycles) ? cycles : 0;
+		}
+
+		// Game-thread CPU time so far (kernel + user), in ms. Windows updates it in scheduler ticks, so
+		// it is exact over a capture but not per frame; per frame the cycle count above is used,
+		// calibrated against this.
+		inline double ThreadCpuMs()
+		{
+			FILETIME created{}, exited{}, kernel{}, user{};
+			if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+				return -1.0;
+			auto hundred_ns = [](const FILETIME& t) { return (static_cast<ULONG64>(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+			return static_cast<double>(hundred_ns(kernel) + hundred_ns(user)) / 10000.0;
+		}
+
+		inline UObject* PointerAt(const void* base, DWORD64 offset)
+		{
+			return base != nullptr ? *reinterpret_cast<UObject* const*>(static_cast<const char*>(base) + offset) : nullptr;
+		}
+
+		inline UClass* ClassOf(const UObject* object)
+		{
+			return object != nullptr ? reinterpret_cast<UClass*>(PointerAt(object, g_class)) : nullptr;
+		}
+
+		// "/Game/Mods/.../BP_Thing.BP_Thing_C" for a class, ".../BP_Thing_C:ReceiveTick" for a function.
+		inline std::string PathOf(const UObject* object)
+		{
+			if (object == nullptr)
+				return {};
+			FString path;
+			static_cast<const UObjectBaseUtility*>(object)->GetPathName(nullptr, path);
+			return path.ToString();
+		}
+
+		// Times one call. Opened at the top of a detour, closed when the detour returns. Never throws;
+		// if anything goes wrong the call simply isn't recorded. The detour calls the original
+		// function exactly once whatever happens here.
+		class Scope
+		{
+		public:
+			Scope(Prof::Kind kind, const void* key, const UObject* name_source) noexcept
+			{
+				if (!Recording())
+					return;
+				try
+				{
+					Prof::Recorder& recorder = *g_recorder;
+					const Prof::Ticks start = Now();
+					const std::uint64_t frame = *g_frame_counter;
+					if (!recorder.HasFrame() || recorder.CurrentFrame() != frame)
+						recorder.BeginFrame(frame, start, ThreadCycles());
+
+					bool created = false;
+					const std::uint32_t index = recorder.Index(kind, key, created);
+					Prof::Ticks begin = start;
+					if (created && name_source != nullptr)
+					{
+						recorder.SetName(index, PathOf(name_source));
+						begin = Now();
+						recorder.AddOverhead(begin - start);
+					}
+					recorder.Push(index, begin);
+					generation_ = g_generation;
+				}
+				catch (...)
+				{
+					generation_ = 0;
+				}
+			}
+
+			~Scope()
+			{
+				// A capture that stopped while this call was running bumped the generation: skip.
+				if (generation_ != 0 && generation_ == g_generation && g_recorder != nullptr)
+					g_recorder->Pop(Now());
+			}
+
+			Scope(const Scope&) = delete;
+			Scope& operator=(const Scope&) = delete;
+
+		private:
+			std::uint64_t generation_ = 0;
+		};
+
+		// ----------------------------------------------------------------------------------------
+		// Detours. Argument types are the engine's (enums passed as their int-sized values). Like
+		// DECLARE_HOOK's own declarations these are ordinary (not inline) functions, so this header
+		// is included by Main.cpp only.
+		// ----------------------------------------------------------------------------------------
+
+		DECLARE_HOOK(FActorTickFunction_ExecuteTick, void, void*, float, int, int, void*);
+		DECLARE_HOOK(FActorComponentTickFunction_ExecuteTick, void, void*, float, int, int, void*);
+		DECLARE_HOOK(UObject_ProcessEvent, void, UObject*, UFunction*, void*);
+		DECLARE_HOOK(UNetDriver_ServerReplicateActors, int, void*, float);
+		DECLARE_HOOK(Global_CollectGarbage, void, unsigned int, bool);
+		DECLARE_HOOK(Global_IncrementalPurgeGarbage, void, bool, double);
+		DECLARE_HOOK(UNavigationSystemV1_Tick, void, void*, float);
+		DECLARE_HOOK(FTickableGameObject_TickObjects, void, UWorld*, int, bool, float);
+
+		void __fastcall Hook_FActorTickFunction_ExecuteTick(void* tick, float delta, int tick_type, int thread, void* completion)
+		{
+			const UClass* owner = Recording() ? ClassOf(PointerAt(tick, g_actor_target)) : nullptr;
+			const Scope scope(Prof::Kind::ActorTick, owner, owner);
+			FActorTickFunction_ExecuteTick_original(tick, delta, tick_type, thread, completion);
+		}
+
+		void __fastcall Hook_FActorComponentTickFunction_ExecuteTick(void* tick, float delta, int tick_type, int thread, void* completion)
+		{
+			const UClass* owner = Recording() ? ClassOf(PointerAt(tick, g_component_target)) : nullptr;
+			const Scope scope(Prof::Kind::ComponentTick, owner, owner);
+			FActorComponentTickFunction_ExecuteTick_original(tick, delta, tick_type, thread, completion);
+		}
+
+		void __fastcall Hook_UObject_ProcessEvent(UObject* object, UFunction* function, void* parameters)
+		{
+			const Scope scope(Prof::Kind::Event, function, function);
+			UObject_ProcessEvent_original(object, function, parameters);
+		}
+
+		int __fastcall Hook_UNetDriver_ServerReplicateActors(void* driver, float delta)
+		{
+			const Scope scope(Prof::Kind::Replication, nullptr, nullptr);
+			return UNetDriver_ServerReplicateActors_original(driver, delta);
+		}
+
+		void __fastcall Hook_Global_CollectGarbage(unsigned int keep_flags, bool full_purge)
+		{
+			const Scope scope(Prof::Kind::GarbageCollect, nullptr, nullptr);
+			Global_CollectGarbage_original(keep_flags, full_purge);
+		}
+
+		void __fastcall Hook_Global_IncrementalPurgeGarbage(bool use_time_limit, double time_limit)
+		{
+			const Scope scope(Prof::Kind::GarbagePurge, nullptr, nullptr);
+			Global_IncrementalPurgeGarbage_original(use_time_limit, time_limit);
+		}
+
+		void __fastcall Hook_UNavigationSystemV1_Tick(void* system, float delta)
+		{
+			const Scope scope(Prof::Kind::Navigation, nullptr, nullptr);
+			UNavigationSystemV1_Tick_original(system, delta);
+		}
+
+		void __fastcall Hook_FTickableGameObject_TickObjects(UWorld* world, int tick_type, bool paused, float delta)
+		{
+			const Scope scope(Prof::Kind::Tickables, nullptr, nullptr);
+			FTickableGameObject_TickObjects_original(world, tick_type, paused, delta);
+		}
+
+		inline std::string UtcStamp()
+		{
+			const std::time_t now = std::time(nullptr);
+			std::tm utc{};
+			gmtime_s(&utc, &now);
+			char buffer[32];
+			std::strftime(buffer, sizeof(buffer), "%Y%m%d_%H%M%S", &utc);
+			return buffer;
+		}
+
+		inline double QpcSeconds()
+		{
+			LARGE_INTEGER frequency{};
+			LARGE_INTEGER counter{};
+			QueryPerformanceFrequency(&frequency);
+			QueryPerformanceCounter(&counter);
+			return frequency.QuadPart > 0 ? static_cast<double>(counter.QuadPart) / static_cast<double>(frequency.QuadPart) : 0.0;
+		}
+	} // namespace Detail
+
+	struct Result
+	{
+		std::string summary;
+		std::vector<std::string> files;   // written, full paths
+		std::vector<std::string> problems;
+	};
+
+	// One capture. Making it installs the hooks (and throws, with nothing left installed, if one
+	// can't be); Finish() or destroying it removes them. Make and destroy it on the game thread.
+	class Capture
+	{
+	public:
+		Capture(const Perf::Settings& settings, int seconds)
+			: seconds_(seconds), summary_rows_(settings.profiler_summary_top)
+		{
+			Detail::g_game_thread = static_cast<DWORD>(*reinterpret_cast<const unsigned int*>(GetDataAddress("Global.GGameThreadId")));
+			if (Detail::g_game_thread != GetCurrentThreadId())
+				throw std::runtime_error("captures can only be started on the game thread");
+			Detail::g_frame_counter = reinterpret_cast<const std::uint64_t*>(GetDataAddress("Global.GFrameCounter"));
+			Detail::g_actor_target = GetAddress(static_cast<const void*>(nullptr), "FActorTickFunction.Target");
+			Detail::g_component_target = GetAddress(static_cast<const void*>(nullptr), "FActorComponentTickFunction.Target");
+			Detail::g_class = GetAddress(static_cast<const void*>(nullptr), "UObjectBase.ClassPrivate");
+
+			start_qpc_ = Detail::QpcSeconds();
+			start_ticks_ = Detail::Now();
+			start_cycles_ = Detail::ThreadCycles();
+			start_cpu_ms_ = Detail::ThreadCpuMs();
+			started_ = std::chrono::steady_clock::now();
+
+			Prof::Options options;
+			options.worst_frames = settings.profiler_worst_frames;
+			const double ticks_per_us = EstimateTicksPerMicrosecond();
+			options.min_trace_event_ticks = static_cast<Prof::Ticks>(ticks_per_us * settings.profiler_trace_min_us);
+			recorder_ = std::make_unique<Prof::Recorder>(options, start_ticks_);
+
+			using namespace Detail;
+			hooks_.reserve(8);
+			hooks_.emplace_back(kActorTick, &Hook_FActorTickFunction_ExecuteTick, &FActorTickFunction_ExecuteTick_original);
+			hooks_.emplace_back(kComponentTick, &Hook_FActorComponentTickFunction_ExecuteTick, &FActorComponentTickFunction_ExecuteTick_original);
+			if (settings.profiler_events)
+				hooks_.emplace_back(kProcessEvent, &Hook_UObject_ProcessEvent, &UObject_ProcessEvent_original);
+			hooks_.emplace_back(kReplicate, &Hook_UNetDriver_ServerReplicateActors, &UNetDriver_ServerReplicateActors_original);
+			hooks_.emplace_back(kCollect, &Hook_Global_CollectGarbage, &Global_CollectGarbage_original);
+			hooks_.emplace_back(kPurge, &Hook_Global_IncrementalPurgeGarbage, &Global_IncrementalPurgeGarbage_original);
+			hooks_.emplace_back(kNavigation, &Hook_UNavigationSystemV1_Tick, &UNavigationSystemV1_Tick_original);
+			hooks_.emplace_back(kTickables, &Hook_FTickableGameObject_TickObjects, &FTickableGameObject_TickObjects_original);
+
+			// Everything is installed: start recording. Nothing after this line throws.
+			Detail::g_recorder = recorder_.get();
+		}
+
+		~Capture()
+		{
+			Stop();
+			// hooks_ is declared last, so it is destroyed (unhooked) before the recorder.
+		}
+
+		Capture(const Capture&) = delete;
+		Capture& operator=(const Capture&) = delete;
+
+		int Seconds() const { return seconds_; }
+		double Elapsed() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count(); }
+		bool Due() const { return Elapsed() >= static_cast<double>(seconds_); }
+		std::uint64_t FramesSoFar() const { return recorder_ ? recorder_->FramesFinished() : 0; }
+
+		// Stops recording, removes the hooks and writes the reports to `folder`.
+		Result Finish(const std::string& folder)
+		{
+			const Prof::Ticks end_ticks = Detail::Now();
+			const double end_qpc = Detail::QpcSeconds();
+			const Prof::Ticks end_cycles = Detail::ThreadCycles();
+			const double end_cpu_ms = Detail::ThreadCpuMs();
+			Stop();
+
+			Prof::Report report;
+			report.seconds = end_qpc - start_qpc_;
+			report.ticks_per_ms = report.seconds > 0.0 ? static_cast<double>(end_ticks - start_ticks_) / (report.seconds * 1000.0) : 0.0;
+			const double cpu_ms = (start_cpu_ms_ >= 0.0 && end_cpu_ms >= start_cpu_ms_) ? end_cpu_ms - start_cpu_ms_ : -1.0;
+			if (cpu_ms >= 0.0 && report.seconds > 0.0)
+				report.thread_cpu_percent = 100.0 * cpu_ms / (report.seconds * 1000.0);
+			// Thread cycles aren't guaranteed to tick at the clock's rate, so convert them with the CPU
+			// time over the whole capture (needs enough of it to be accurate).
+			if (cpu_ms >= 200.0 && start_cycles_ != 0 && end_cycles > start_cycles_)
+				report.cycles_per_ms = static_cast<double>(end_cycles - start_cycles_) / cpu_ms;
+
+			Result result;
+			result.summary = Prof::FormatSummary(*recorder_, report, summary_rows_);
+
+			const std::string base = folder + "/Profile_" + Detail::UtcStamp() + "_UTC";
+			try
+			{
+				std::filesystem::create_directories(std::filesystem::u8path(folder));
+				WriteFile(base + ".txt", result.summary, result);
+				WriteFile(base + ".csv", Prof::FormatCsv(*recorder_, report), result);
+				if (!recorder_->WorstFrames().empty())
+					WriteFile(base + "_slowest_frames.json", Prof::ChromeTrace(*recorder_, report).dump(), result);
+			}
+			catch (const std::exception& error)
+			{
+				result.problems.push_back(std::string("writing the reports: ") + error.what());
+			}
+			return result;
+		}
+
+	private:
+		void Stop() noexcept
+		{
+			if (Detail::g_recorder == recorder_.get())
+				Detail::g_recorder = nullptr;
+			++Detail::g_generation;
+			hooks_.clear();   // each guard disables its hook (and logs, never throws, if it can't)
+		}
+
+		// A rough tick rate for the trace threshold only; the reports use the real calibration.
+		static double EstimateTicksPerMicrosecond()
+		{
+			const double q0 = Detail::QpcSeconds();
+			const Prof::Ticks t0 = Detail::Now();
+			double q1 = q0;
+			while (q1 - q0 < 0.002)
+				q1 = Detail::QpcSeconds();
+			const Prof::Ticks t1 = Detail::Now();
+			return static_cast<double>(t1 - t0) / ((q1 - q0) * 1e6);
+		}
+
+		static void WriteFile(const std::string& path, const std::string& text, Result& result)
+		{
+			std::ofstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::trunc);
+			if (!file)
+			{
+				result.problems.push_back("cannot write " + path);
+				return;
+			}
+			file << text;
+			if (!file)
+				result.problems.push_back("error writing " + path);
+			else
+				result.files.push_back(path);
+		}
+
+		int seconds_ = 60;
+		int summary_rows_ = 15;
+		double start_qpc_ = 0.0;
+		Prof::Ticks start_ticks_ = 0;
+		Prof::Ticks start_cycles_ = 0;
+		double start_cpu_ms_ = -1.0;
+		std::chrono::steady_clock::time_point started_;
+		std::unique_ptr<Prof::Recorder> recorder_;
+		std::vector<PluginGuards::HookGuard> hooks_;   // last: removed first
+	};
+} // namespace Profiler

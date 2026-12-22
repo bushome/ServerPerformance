@@ -193,5 +193,39 @@
     // The stats log starts a new file at this size and keeps this many old ones.
     "LogFileMaxSize_MB": 5,
     "LogFilesKept": 3
+  },
+
+  // Game-thread profiler: ServerPerformance.Profile [seconds|status|stop] on RCON or the admin
+  // console. For the length of a capture it times, on the game thread only: actor and component
+  // ticks (grouped by class), Blueprint events and RPCs (grouped by function), replication, garbage
+  // collection and purging, the navigation system and tickable objects. When it ends it writes a
+  // summary to the API log, and three files to the Profiles folder next to this config: the summary
+  // (.txt), every class and function timed (.csv) and the slowest frames with each call in them
+  // (_slowest_frames.json, open it at https://ui.perfetto.dev).
+  //
+  // Nothing is hooked between captures. While one runs the server does a little more work per
+  // call it times, so expect it to run slightly slower than usual during the capture.
+  "Profiler": {
+    // false: ServerPerformance.Profile refuses to start, and the profiler's engine functions are
+    // not even looked up when the plugin loads (so a game update that moves one can't stop the
+    // plugin loading). Turning it back on needs the plugin reloaded, not only its config.
+    "Enabled": true,
+
+    // Capture length when the command gives none, and the longest one the command accepts.
+    "DefaultCapture_Seconds": 60,
+    "MaxCapture_Seconds": 600,
+
+    // true: also time UObject::ProcessEvent, where Blueprint events (ReceiveTick, timers, custom
+    // events) and RPCs run. This is what names mod Blueprints. It is called very often, so it adds
+    // the most overhead; false keeps only the ticks and the fixed engine stages.
+    "TimeBlueprintEvents": true,
+
+    // How many of the slowest frames go into the trace file with every timed call in them, and the
+    // shortest call written there (shorter ones still count in the summary and the CSV).
+    "TraceSlowestFrames": 10,
+    "TraceMinCall_Microseconds": 50,
+
+    // Rows of the top-by-exclusive-time list in the summary. The CSV always has every row.
+    "SummaryRows": 15
   }
 }

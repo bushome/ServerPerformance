@@ -19,6 +19,10 @@ garbage-collection schedule), can lower how often structures replicate, and repo
 rate, UObject counts, dino and structure counts, memory and network, on demand and in a rotating stats log,
 with every server stall logged by time and length. `ServerPerformance.CVar` reads or sets any console
 variable live, so values can be tried on a running server before they go into the config.
+On ASA, `ServerPerformance.Profile` times the game thread for a set time (actor and component ticks by
+class, Blueprint events by function, replication, garbage collection) and writes a summary, a CSV and a
+trace of the slowest frames that opens in Perfetto: a stand-in for Unreal Insights on a server build
+that has its tracing compiled out.
 
 **Status: in testing.** The ASA version runs on the test server (garbage-collection settings measured on a
 Lost Colony live save); the ASE version has not run on a server yet.
@@ -67,5 +71,6 @@ Build and install steps are in each folder's README.
 
 Developed with AI assistance (Claude Opus 5.5 and Codex GPT 6.2 Sol). Every change is reviewed and tested on a dedicated test server
 before going live.
+Work from 2026-12-21 onward uses Claude Opus 5.6 in place of Opus 5.5.
 
 Coding conventions and the review and testing process: [bushome/standards](https://github.com/bushome/standards).
