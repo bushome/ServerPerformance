@@ -498,6 +498,24 @@ static void CheckShipped(const Settings& s)
 	CHECK(s.profiler_events && s.profiler_worst_frames == 10 && s.profiler_trace_min_us == 50 && s.profiler_summary_top == 15);
 }
 
+static void TestStructureRules()
+{
+	Settings a;
+	a.structures = true;
+	Settings b = a;
+	CHECK(Perf::SameStructureRules(a, b));
+	b.structure_check_seconds += 10;   // when to look, not what to do
+	CHECK(Perf::SameStructureRules(a, b));
+	b.structure_exclude.push_back("Vault");
+	CHECK(!Perf::SameStructureRules(a, b));
+	b = a;
+	b.structure_net_frequency = 1.0;
+	CHECK(!Perf::SameStructureRules(a, b));
+	b = a;
+	b.structures = false;
+	CHECK(!Perf::SameStructureRules(a, b));
+}
+
 int main(int argc, char** argv)
 {
 	TestDefaults();
@@ -514,6 +532,7 @@ int main(int argc, char** argv)
 	TestStatsText();
 	TestProfilerSettings();
 	TestRecorder();
+	TestStructureRules();
 
 	if (argc > 1)
 	{

@@ -266,11 +266,65 @@ namespace Profiler
 		}
 	} // namespace Detail
 
-	struct Result
+	struct WriteResult
 	{
-		std::string summary;
 		std::vector<std::string> files;   // written, full paths
 		std::vector<std::string> problems;
+	};
+
+	// A finished capture, ready to be written. It holds no engine objects, only counts and names, so
+	// Write() can run on any thread: a trace of many calls can take half a second to build.
+	class Reports
+	{
+	public:
+		Reports(std::unique_ptr<Prof::Recorder> recorder, const Prof::Report& report, std::string summary, std::string folder)
+			: recorder_(std::move(recorder)), report_(report), summary_(std::move(summary)), folder_(std::move(folder)),
+			  base_(folder_ + "/Profile_" + Detail::UtcStamp() + "_UTC")
+		{
+		}
+
+		const std::string& Summary() const { return summary_; }
+
+		WriteResult Write() const
+		{
+			WriteResult result;
+			try
+			{
+				std::filesystem::create_directories(std::filesystem::u8path(folder_));
+				WriteFile(base_ + ".txt", summary_, result);
+				WriteFile(base_ + ".csv", Prof::FormatCsv(*recorder_, report_), result);
+				if (!recorder_->WorstFrames().empty())
+					WriteFile(base_ + "_slowest_frames.json", Prof::ChromeTrace(*recorder_, report_).dump(), result);
+			}
+			catch (const std::exception& error)
+			{
+				result.problems.push_back(std::string("writing the reports: ") + error.what());
+			}
+			return result;
+		}
+
+	private:
+		static void WriteFile(const std::string& path, const std::string& text, WriteResult& result)
+		{
+			std::ofstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::trunc);
+			if (!file)
+			{
+				result.problems.push_back("cannot write " + path);
+				return;
+			}
+			file << text;
+			file.flush();
+			if (!file)
+				result.problems.push_back("error writing " + path);
+			else
+				result.files.push_back(path);
+		}
+
+		std::unique_ptr<Prof::Recorder> recorder_;
+		Prof::Report report_;
+		std::string summary_;
+		std::string folder_;
+		std::string base_;
 	};
 
 	// One capture. Making it installs the hooks (and throws, with nothing left installed, if one
@@ -331,8 +385,8 @@ namespace Profiler
 		bool Due() const { return Elapsed() >= static_cast<double>(seconds_); }
 		std::uint64_t FramesSoFar() const { return recorder_ ? recorder_->FramesFinished() : 0; }
 
-		// Stops recording, removes the hooks and writes the reports to `folder`.
-		Result Finish(const std::string& folder)
+		// Stops recording, removes the hooks and hands over the reports for `folder`. Call it once.
+		std::shared_ptr<const Reports> Finish(const std::string& folder)
 		{
 			const Prof::Ticks end_ticks = Detail::Now();
 			const double end_qpc = Detail::QpcSeconds();
@@ -351,23 +405,8 @@ namespace Profiler
 			if (cpu_ms >= 200.0 && start_cycles_ != 0 && end_cycles > start_cycles_)
 				report.cycles_per_ms = static_cast<double>(end_cycles - start_cycles_) / cpu_ms;
 
-			Result result;
-			result.summary = Prof::FormatSummary(*recorder_, report, summary_rows_);
-
-			const std::string base = folder + "/Profile_" + Detail::UtcStamp() + "_UTC";
-			try
-			{
-				std::filesystem::create_directories(std::filesystem::u8path(folder));
-				WriteFile(base + ".txt", result.summary, result);
-				WriteFile(base + ".csv", Prof::FormatCsv(*recorder_, report), result);
-				if (!recorder_->WorstFrames().empty())
-					WriteFile(base + "_slowest_frames.json", Prof::ChromeTrace(*recorder_, report).dump(), result);
-			}
-			catch (const std::exception& error)
-			{
-				result.problems.push_back(std::string("writing the reports: ") + error.what());
-			}
-			return result;
+			std::string summary = Prof::FormatSummary(*recorder_, report, summary_rows_);
+			return std::make_shared<const Reports>(std::move(recorder_), report, std::move(summary), folder);
 		}
 
 	private:
@@ -389,21 +428,6 @@ namespace Profiler
 				q1 = Detail::QpcSeconds();
 			const Prof::Ticks t1 = Detail::Now();
 			return static_cast<double>(t1 - t0) / ((q1 - q0) * 1e6);
-		}
-
-		static void WriteFile(const std::string& path, const std::string& text, Result& result)
-		{
-			std::ofstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::trunc);
-			if (!file)
-			{
-				result.problems.push_back("cannot write " + path);
-				return;
-			}
-			file << text;
-			if (!file)
-				result.problems.push_back("error writing " + path);
-			else
-				result.files.push_back(path);
 		}
 
 		int seconds_ = 60;

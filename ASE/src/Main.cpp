@@ -204,7 +204,8 @@ namespace
 	}
 
 	// Sets one variable and checks the engine took it. Returns the engine's value afterwards, or
-	// nullopt with `problem` filled in.
+	// nullopt with `problem` filled in. If the engine made something else of the value (text it reads as
+	// 0, a number outside the variable's range), the value from before is put back.
 	std::optional<std::string> WriteCVar(const std::string& name, const std::string& value, std::string& problem)
 	{
 		std::string raw;
@@ -229,7 +230,21 @@ namespace
 			return after;
 		}
 
-		problem = "the engine kept " + after.value_or("?");
+		if (after && !Perf::ValuesMatch(*before, *after))
+		{
+			problem = "the engine made it " + *after;
+			Engine::SetCVar(name, *before);
+			const std::optional<std::string> now = ReadCVar(name);
+			if (now && Perf::ValuesMatch(*before, *now))
+				problem += ", so " + *before + " was put back";
+			else
+			{
+				problem += " and it could not be put back to " + *before;
+				g_originals[Perf::Lower(name)].changed = true;   // tried again when the plugin unloads
+			}
+		}
+		else
+			problem = "the engine kept " + after.value_or("?");
 		if (!FirstLine(set.output).empty())
 			problem += " (engine: " + FirstLine(set.output) + ")";
 		return std::nullopt;
@@ -606,7 +621,9 @@ namespace
 		for (const std::string& warning : loaded.warnings)
 			Log::GetLog()->warn("Config: {}", warning);
 
-		const bool structures_were_on = g_settings_loaded && g_settings.structures;
+		// Undone with the settings that lowered them; the next pass applies the new ones.
+		if (g_world_ready && g_settings_loaded && !Perf::SameStructureRules(g_settings, loaded))
+			RestoreStructureFrequencies();
 		std::vector<std::string> previous_names;
 		for (const CVarState& state : g_cvars)
 			previous_names.push_back(state.name);
@@ -632,8 +649,6 @@ namespace
 				if (!IsConfigured(name))
 					RestoreOriginal(name);
 			ApplyAllCVars();
-			if (structures_were_on && !g_settings.structures)
-				RestoreStructureFrequencies();
 			Schedule();
 		}
 		return true;

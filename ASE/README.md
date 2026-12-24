@@ -334,6 +334,8 @@ a while under normal load, and put the value you settle on in `config.json`.
   `ServerPerformance.Reload`. Until then nothing is changed.
 - **`<name> = <value> not applied: not a console variable in this game build`.** The name is misspelled
   or this engine build doesn't have it. `ServerPerformance.CVar <name>` gives the same answer on demand.
+- **`... not applied: the engine made it ..., so ... was put back`.** The engine can't use the value as
+  written, for example text for a variable that takes a number, or a number outside its range.
 - **`... not applied: the engine kept ...`.** The engine refused the value, usually because the variable
   is read-only at runtime or was set by a higher-priority source (command line, device profile). Set it in
   `Engine.ini` instead, or remove it from the config.

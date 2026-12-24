@@ -33,9 +33,11 @@
 #include <chrono>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -215,7 +217,8 @@ namespace
 	}
 
 	// Sets one variable and checks the engine took it. Returns the engine's value afterwards, or
-	// nullopt with `problem` filled in.
+	// nullopt with `problem` filled in. If the engine made something else of the value (text it reads as
+	// 0, a number outside the variable's range), the value from before is put back.
 	std::optional<std::string> WriteCVar(const std::string& name, const std::string& value, std::string& problem)
 	{
 		std::string raw;
@@ -240,7 +243,21 @@ namespace
 			return after;
 		}
 
-		problem = "the engine kept " + after.value_or("?");
+		if (after && !Perf::ValuesMatch(*before, *after))
+		{
+			problem = "the engine made it " + *after;
+			Engine::SetCVar(name, *before);
+			const std::optional<std::string> now = ReadCVar(name);
+			if (now && Perf::ValuesMatch(*before, *now))
+				problem += ", so " + *before + " was put back";
+			else
+			{
+				problem += " and it could not be put back to " + *before;
+				g_originals[Perf::Lower(name)].changed = true;   // tried again when the plugin unloads
+			}
+		}
+		else
+			problem = "the engine kept " + after.value_or("?");
 		if (!FirstLine(set.output).empty())
 			problem += " (engine: " + FirstLine(set.output) + ")";
 		return std::nullopt;
@@ -617,7 +634,9 @@ namespace
 		for (const std::string& warning : loaded.warnings)
 			Log::GetLog()->warn("Config: {}", warning);
 
-		const bool structures_were_on = g_settings_loaded && g_settings.structures;
+		// Undone with the settings that lowered them; the next pass applies the new ones.
+		if (g_world_ready && g_settings_loaded && !Perf::SameStructureRules(g_settings, loaded))
+			RestoreStructureFrequencies();
 		std::vector<std::string> previous_names;
 		for (const CVarState& state : g_cvars)
 			previous_names.push_back(state.name);
@@ -643,8 +662,6 @@ namespace
 				if (!IsConfigured(name))
 					RestoreOriginal(name);
 			ApplyAllCVars();
-			if (structures_were_on && !g_settings.structures)
-				RestoreStructureFrequencies();
 			Schedule();
 		}
 		return true;
@@ -662,20 +679,56 @@ namespace
 		return PluginDir() + "/Profiles";
 	}
 
-	// Ends the running capture: removes its hooks and writes the reports.
+	// The report files are built and written on their own thread, so a big trace doesn't stall the server.
+	std::jthread g_report_thread;   // joined in Plugin_Unload
+	bool g_reports_pending = false; // game thread only
+	std::mutex g_written_mutex;
+	std::optional<Profiler::WriteResult> g_written;   // set by the thread, taken by ReportWritten
+
+	// Logs the files once they are written. Called every second, and with wait=true on unload.
+	void ReportWritten(bool wait = false)
+	{
+		if (!g_reports_pending)
+			return;
+		if (wait && g_report_thread.joinable())
+			g_report_thread.join();
+		std::optional<Profiler::WriteResult> written;
+		{
+			const std::lock_guard lock(g_written_mutex);
+			written.swap(g_written);
+		}
+		if (!written)
+		{
+			if (wait)
+				g_reports_pending = false;
+			return;
+		}
+		g_reports_pending = false;
+		for (const std::string& file : written->files)
+			ReportImportant("Profile written: " + file);
+		for (const std::string& problem : written->problems)
+			Log::GetLog()->error("Profile: {}", problem);
+	}
+
+	// Ends the running capture: removes its hooks, logs the summary and starts writing the reports.
 	void FinishCapture()
 	{
 		std::unique_ptr<Profiler::Capture> capture = std::move(g_capture);
 		if (!capture)
 			return;
-		const Profiler::Result result = capture->Finish(ProfilesDir());
+		const std::shared_ptr<const Profiler::Reports> reports = capture->Finish(ProfilesDir());
 		capture.reset();
 
-		ReportImportant(result.summary);
-		for (const std::string& file : result.files)
-			ReportImportant("Profile written: " + file);
-		for (const std::string& problem : result.problems)
-			Log::GetLog()->error("Profile: {}", problem);
+		ReportImportant(reports->Summary());
+		g_reports_pending = true;
+		g_report_thread = PluginGuards::StartThread("Profile reports", [reports](std::stop_token)
+		{
+			Profiler::WriteResult result;
+			try { result = reports->Write(); }
+			catch (...) { result.problems.push_back("writing the reports failed"); }
+			const std::lock_guard lock(g_written_mutex);
+			g_written = std::move(result);
+		});
 	}
 
 	// ------------------------------------------------------------------------------------------
@@ -689,6 +742,7 @@ namespace
 		{
 			SampleTickRate();
 
+			ReportWritten();
 			if (g_capture && g_capture->Due())
 				FinishCapture();
 
@@ -870,7 +924,7 @@ namespace
 			if (!g_capture)
 				return PROJECT_NAME ": no profile capture is running";
 			FinishCapture();
-			return PROJECT_NAME ": capture stopped. The summary is in the API log; the reports are in ArkApi/Plugins/" PROJECT_NAME "/Profiles";
+			return PROJECT_NAME ": capture stopped. The summary is in the API log; the reports are being written to ArkApi/Plugins/" PROJECT_NAME "/Profiles";
 		}
 
 		if (!g_settings.profiler)
@@ -879,6 +933,8 @@ namespace
 			return PROJECT_NAME ": the profiler was turned on after the plugin loaded; reload the plugin itself (not only its config) to use it";
 		if (g_capture)
 			return PROJECT_NAME ": a capture is already running (" PROJECT_NAME ".Profile status / stop)";
+		if (g_reports_pending)
+			return PROJECT_NAME ": the last capture's reports are still being written; try again in a few seconds";
 		if (!g_world_ready)
 			return PROJECT_NAME ": the world isn't loaded yet";
 
@@ -1013,6 +1069,7 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 
 	try
 	{
+		ReportWritten(true);     // reports still being written are finished first
 		if (g_world_ready)
 		{
 			RestoreAllOriginals();

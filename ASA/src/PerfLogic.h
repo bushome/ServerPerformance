@@ -509,6 +509,14 @@ namespace Perf
 			[&](const std::string& part) { return ContainsNoCase(class_path, part); });
 	}
 
+	// True when the structure pass would treat every structure the same with both settings. If not, what
+	// the old settings lowered has to be put back before the new ones apply.
+	inline bool SameStructureRules(const Settings& a, const Settings& b)
+	{
+		return a.structures == b.structures && a.structure_net_frequency == b.structure_net_frequency
+			&& a.structure_min_net_frequency == b.structure_min_net_frequency && a.structure_exclude == b.structure_exclude;
+	}
+
 	// The structure pass only ever lowers: a structure already at or below the target is left alone.
 	inline bool NeedsLowering(double current, double target)
 	{
