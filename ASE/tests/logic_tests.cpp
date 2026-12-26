@@ -10,9 +10,11 @@
 //   logic_tests.exe configs\config.json --shipped
 // configs\config.commented.json holds the same values, so it must pass the same check.
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 #include "PerfLogic.h"
@@ -344,7 +346,8 @@ static void TestProfilerSettings()
 {
 	const Settings d = Parse("{}");
 	CHECK(d.profiler && d.profiler_default_seconds == 60 && d.profiler_max_seconds == 600);
-	CHECK(d.profiler_plugins);
+	CHECK(d.profiler_plugins && d.profiler_replication);
+	CHECK(!Parse(R"({ "Profiler": { "TimeReplicationStages": false } })").profiler_replication);
 	CHECK(d.profiler_events && d.profiler_worst_frames == 10 && d.profiler_trace_min_us == 50 && d.profiler_summary_top == 15);
 
 	const Settings s = Parse(R"({ "Profiler": { "Enabled": false, "DefaultCapture_Seconds": 30, "MaxCapture_Seconds": 120,
@@ -358,6 +361,131 @@ static void TestProfilerSettings()
 	CHECK(c.profiler_default_seconds == 300 && HasWarning(c, "DefaultCapture_Seconds"));
 	CHECK(HasWarning(Parse(R"({ "Profiler": 5 })"), "Profiler must be an object"));
 	CHECK(!HasWarning(Parse(R"({ "Profiler": {} })"), "unknown setting"));
+}
+
+static void TestGridUpdate()
+{
+	CHECK(Parse("{}").grid_update_frames == 1);
+	CHECK(Parse(R"({ "Replication": { "GridUpdate_Frames": 3 } })").grid_update_frames == 3);
+	CHECK(!HasWarning(Parse(R"({ "Replication": {} })"), "unknown setting"));
+	CHECK(HasWarning(Parse(R"({ "Replication": { "GridUpdate_Frames": 0 } })"), "GridUpdate_Frames"));
+	CHECK(HasWarning(Parse(R"({ "Replication": { "GridUpdate_Frames": 99 } })"), "GridUpdate_Frames"));
+
+	auto pattern = [](EveryNth& gate, int calls)
+	{
+		std::string out;
+		for (int i = 0; i < calls; ++i)
+			out += gate.ShouldRun(false) ? 'R' : '.';
+		return out;
+	};
+	EveryNth gate;
+	CHECK(pattern(gate, 4) == "RRRR");   // 1 = every call
+	gate.SetInterval(3);
+	CHECK(pattern(gate, 7) == "R..R..R");
+	CHECK(gate.Calls() == 11 && gate.Held() == 4);
+	CHECK(!gate.ShouldRun(false));
+	CHECK(gate.ShouldRun(true));         // must run: runs, and the count starts again
+	CHECK(pattern(gate, 3) == "..R");
+	for (int i = 0; i < 5; ++i)
+		CHECK(gate.ShouldRun(true));
+	gate.SetInterval(2);
+	CHECK(pattern(gate, 4) == "R.R.");
+	gate.SetInterval(0);
+	CHECK(gate.Interval() == 1 && pattern(gate, 3) == "RRR");
+}
+
+static void TestReplicationReport()
+{
+	using namespace Prof;
+	int dino = 0, box = 0, moving = 0, still = 0, cell = 0;
+	Report report;
+	report.seconds = 1.0;
+	report.ticks_per_ms = 10.0;
+	bool created = false;
+	CHECK(ShortName("/Script/ShooterGame.Grid") == "Grid" && ShortName("Grid") == "Grid");
+
+	Recorder r(Options{}, 0);
+	const auto all = r.Index(Kind::Replication, nullptr, created);
+	const auto conn = r.Index(Kind::RepConnection, nullptr, created);
+	const auto grid1 = r.Index(Kind::RepGrid, &moving, created);
+	const auto grid2 = r.Index(Kind::RepGrid, &still, created);
+	const auto gather1 = r.Index(Kind::RepGather, &moving, created);
+	const auto gather2 = r.Index(Kind::RepGather, &cell, created);
+	const auto sort = r.Index(Kind::RepSort, nullptr, created);
+	const auto send = r.Index(Kind::RepSend, nullptr, created);
+	const auto pre = r.Index(Kind::RepPreUpdate, &dino, created);
+	const auto actor = r.Index(Kind::RepActor, &dino, created);
+	CHECK(created);   // the same class under another kind is its own entry
+	r.SetName(actor, "/Game/Dino.Dino_C");
+	r.SetName(grid1, "/Script/ShooterGame.MovingGrid");
+	r.SetName(grid2, "/Script/ShooterGame.DormantGrid");
+
+	// One frame of 330: replication [0,200] = connection [0,5], grids [10,100] and [100,110],
+	// gather [110,130] with another node [115,125] inside, sort [130,180] with send [160,175] inside
+	// (pre-update [161,163], one actor [163,173]); 25 left over.
+	r.BeginFrame(1, 0, 0);
+	r.Push(all, 0);
+	r.Push(conn, 0); r.Pop(5);
+	r.Push(grid1, 10); r.Pop(100);
+	r.Push(grid2, 100); r.Pop(110);
+	r.Push(gather1, 110); r.Push(gather2, 115); r.Pop(125); r.Pop(130);
+	r.Push(sort, 130);
+	r.Push(send, 160); r.Push(pre, 161); r.Pop(163); r.Push(actor, 163); r.Pop(173); r.Pop(175);
+	r.Pop(180);
+	r.Pop(200);
+	r.BeginFrame(2, 330, 0);
+
+	CHECK(TotalOfKind(r, Kind::RepGrid).inclusive == 100 && TotalOfKind(r, Kind::RepGrid).longest == 90);
+	CHECK(TotalOfKind(r, Kind::RepGather).inclusive == 30 && TotalOfKind(r, Kind::RepGather).exclusive == 20);
+	CHECK(TotalOfKind(r, Kind::Replication).exclusive == 25);
+	CHECK(FormatReplication(r, report, 5).empty());   // stages not timed: no section
+	CHECK(FormatSummary(r, report, 5).find("Replication by stage") == std::string::npos);
+
+	ReplicationCounts& counts = r.Replication();
+	counts.stages_timed = true;
+	counts.has_driver = true;
+	counts.sorted = 70;
+	counts.grids[&moving].walked = 50000;
+	counts.classes[&dino] = { "/Game/Dino.Dino_C", 1600 };
+	counts.classes[&box] = { "/Game/Box.Box_C", 50 };
+
+	const std::string text = FormatReplication(r, report, 5);
+	CHECK(text.find("  20.000  20.00  all of it") != std::string::npos);
+	CHECK(text.find("  0.500  0.50  connections:") != std::string::npos);
+	CHECK(text.find("  10.000  9.00  grid:") != std::string::npos);
+	CHECK(text.find("  9.000  9.00    MovingGrid, 50000 actors") != std::string::npos);
+	CHECK(text.find("  1.000  1.00    DormantGrid, 0 actors") != std::string::npos);
+	CHECK(text.find("  2.000  2.00  gather:") != std::string::npos);
+	CHECK(text.find("  3.500  -  sort:") != std::string::npos);
+	CHECK(text.find("  1.500  1.50  send:") != std::string::npos);
+	CHECK(text.find("  0.200  0.20    of which the actors' own preparation") != std::string::npos);
+	CHECK(text.find("  1.000  1.00    of which updating the actors") != std::string::npos);
+	CHECK(text.find("  2.500  -  anything else") != std::string::npos);   // the stages add up to all of it
+	CHECK(text.find("70 actors to send, 1 updates made") != std::string::npos);
+	CHECK(text.find("1650 actors of 2 classes") != std::string::npos);
+	CHECK(text.find("  1600  /Game/Dino.Dino_C") < text.find("  50  /Game/Box.Box_C"));
+	CHECK(text.find("  1.000  1.0  1.00  /Game/Dino.Dino_C") != std::string::npos);
+	CHECK(FormatReplication(r, report, 1).find("Box_C") == std::string::npos);
+	CHECK(FormatSummary(r, report, 5).find("Replication by stage") != std::string::npos);
+
+	const std::string csv = FormatCsv(r, report);
+	CHECK(csv.find("\nRepActor,/Game/Dino.Dino_C,1,") != std::string::npos);
+	CHECK(csv.find("\nRepInGrid,/Game/Dino.Dino_C,1600,,,,,,\n") != std::string::npos);
+	std::istringstream rows(csv);
+	for (std::string row; std::getline(rows, row);)
+		CHECK(std::count(row.begin(), row.end(), ',') == 8);   // every row has every column
+
+	// No replication graph, or no stage seen: says so instead of printing zeros.
+	Recorder other(Options{}, 0);
+	const auto only = other.Index(Kind::Replication, nullptr, created);
+	other.BeginFrame(1, 0, 0);
+	other.Push(only, 0); other.Pop(50);
+	other.BeginFrame(2, 100, 0);
+	other.Replication().stages_timed = true;
+	CHECK(FormatReplication(other, report, 5).find("doesn't use a replication graph") != std::string::npos);
+	other.Replication().has_driver = true;
+	CHECK(FormatReplication(other, report, 5).find("No stage was seen") != std::string::npos);
+	CHECK(FormatReplication(other, report, 5).find("sort:") == std::string::npos);
 }
 
 static void TestRecorder()
@@ -545,7 +673,8 @@ static void CheckShipped(const Settings& s)
 	CHECK(Near(s.hitch_threshold, 25.0));
 	CHECK(s.stats_log_max_mb == 5 && s.stats_log_files == 3);
 	CHECK(s.profiler && s.profiler_default_seconds == 60 && s.profiler_max_seconds == 600);
-	CHECK(s.profiler_plugins);
+	CHECK(s.profiler_plugins && s.profiler_replication);
+	CHECK(s.grid_update_frames == 1);
 	CHECK(s.profiler_events && s.profiler_worst_frames == 10 && s.profiler_trace_min_us == 50 && s.profiler_summary_top == 15);
 }
 
@@ -584,6 +713,8 @@ int main(int argc, char** argv)
 	TestProfilerSettings();
 	TestRecorder();
 	TestPluginTotals();
+	TestGridUpdate();
+	TestReplicationReport();
 	TestStructureRules();
 
 	if (argc > 1)

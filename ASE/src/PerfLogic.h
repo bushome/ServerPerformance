@@ -233,6 +233,9 @@ namespace Perf
 		int structure_check_seconds = 300;
 		std::vector<std::string> structure_exclude;
 
+		// Replication graph
+		int grid_update_frames = 1;   // update the positions in the grid every this many frames; 1 = the engine's own
+
 		// Stats
 		int stats_seconds = 300;   // 0 = no periodic stats lines
 		bool stats_to_api_log = false;
@@ -248,6 +251,7 @@ namespace Perf
 		int profiler_max_seconds = 600;
 		bool profiler_events = true;          // also time UObject::ProcessEvent (Blueprint events, RPCs)
 		bool profiler_plugins = true;         // also time other plugins' tick and timer callbacks
+		bool profiler_replication = true;     // also time the stages of replication and count its actors
 		int profiler_worst_frames = 10;       // slowest frames written to the trace with every call
 		int profiler_trace_min_us = 50;       // calls shorter than this are left out of the trace
 		int profiler_summary_top = 15;        // rows in the summary
@@ -426,6 +430,9 @@ namespace Perf
 			s.structure_min_net_frequency = s.structure_net_frequency;
 		}
 
+		const nlohmann::json& rep = Section(root, "Replication", w);
+		ReadInt(rep, "GridUpdate_Frames", s.grid_update_frames, 1, 10, "Replication.", w);
+
 		const nlohmann::json& stats = Section(root, "Stats", w);
 		ReadInt(stats, "LogInterval_Seconds", s.stats_seconds, 0, 86400, "Stats.", w);
 		ReadBool(stats, "AlsoWriteToApiLog", s.stats_to_api_log, "Stats.", w);
@@ -441,6 +448,7 @@ namespace Perf
 		ReadInt(prof, "MaxCapture_Seconds", s.profiler_max_seconds, 5, 3600, "Profiler.", w);
 		ReadBool(prof, "TimeBlueprintEvents", s.profiler_events, "Profiler.", w);
 		ReadBool(prof, "TimePluginCallbacks", s.profiler_plugins, "Profiler.", w);
+		ReadBool(prof, "TimeReplicationStages", s.profiler_replication, "Profiler.", w);
 		ReadInt(prof, "TraceSlowestFrames", s.profiler_worst_frames, 0, 100, "Profiler.", w);
 		ReadInt(prof, "TraceMinCall_Microseconds", s.profiler_trace_min_us, 0, 1000000, "Profiler.", w);
 		ReadInt(prof, "SummaryRows", s.profiler_summary_top, 1, 200, "Profiler.", w);
@@ -453,7 +461,7 @@ namespace Perf
 
 		// Anything else at the top level is probably a typo.
 		static const char* known[] = { "GarbageCollection", "ConsoleVariables", "ConsoleVariables_Reapply_Seconds",
-			"Structures", "Stats", "Profiler" };
+			"Structures", "Replication", "Stats", "Profiler" };
 		for (auto it = root.begin(); it != root.end(); ++it)
 		{
 			if (std::find_if(std::begin(known), std::end(known), [&](const char* k) { return it.key() == k; }) == std::end(known))
@@ -462,6 +470,45 @@ namespace Perf
 
 		return s;
 	}
+
+	// ------------------------------------------------------------------------------------------
+	// Work done every Nth frame
+	// ------------------------------------------------------------------------------------------
+
+	// Lets one call in every `interval` through. A call that must run anyway restarts the count, so
+	// there are never more than interval - 1 calls in a row held back.
+	class EveryNth
+	{
+	public:
+		void SetInterval(int interval)
+		{
+			interval_ = (std::max)(interval, 1);
+			held_ = interval_;   // the next call runs
+		}
+
+		bool ShouldRun(bool must_run)
+		{
+			++calls_;
+			if (!must_run && held_ + 1 < interval_)
+			{
+				++held_;
+				++held_total_;
+				return false;
+			}
+			held_ = 0;
+			return true;
+		}
+
+		int Interval() const { return interval_; }
+		std::uint64_t Calls() const { return calls_; }
+		std::uint64_t Held() const { return held_total_; }
+
+	private:
+		int interval_ = 1;
+		int held_ = 0;
+		std::uint64_t calls_ = 0;
+		std::uint64_t held_total_ = 0;
+	};
 
 	// ------------------------------------------------------------------------------------------
 	// Memory release

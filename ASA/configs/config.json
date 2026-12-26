@@ -31,6 +31,9 @@
       "Transmitter"
     ]
   },
+  "Replication": {
+    "GridUpdate_Frames": 1
+  },
   "Stats": {
     "LogInterval_Seconds": 300,
     "AlsoWriteToApiLog": false,
@@ -46,6 +49,7 @@
     "MaxCapture_Seconds": 600,
     "TimeBlueprintEvents": true,
     "TimePluginCallbacks": true,
+    "TimeReplicationStages": true,
     "TraceSlowestFrames": 10,
     "TraceMinCall_Microseconds": 50,
     "SummaryRows": 15

@@ -12,6 +12,8 @@
 //     shipped config instead tunes ARK's own collection schedule through ConsoleVariables.
 //   * Optional structure replication pass: lowers NetUpdateFrequency on structures, never raises it,
 //     and puts the class defaults back when turned off or unloaded.
+//   * Optional replication grid throttle: updates the positions in the replication graph's grid of
+//     moving actors every Nth frame instead of every frame (GridUpdate.h).
 //   * Hitch log: any one-second sample below Stats.HitchThreshold_TicksPerSecond is written to the
 //     stats log with its length, so a freeze can be matched to what ran at that moment.
 //   * Stats: real server tick rate (from the engine's frame counter), UObject counts, dino and
@@ -22,8 +24,8 @@
 //     plugins' callbacks on the game thread for a set time, then writes a summary, a CSV and a trace
 //     of the slowest frames (Profiler.h, PluginCallbacks.h, ProfileLogic.h).
 //
-// The profiler's hooks are the only hooks, and they exist only while a capture runs. Everything
-// else runs from the server API's one-second timer and the RCON / admin console commands, all on
+// The only hooks are the replication grid's, which exists only while that setting is on, and the
+// profiler's, which exist only while a capture runs. Everything else runs from the server API's one-second timer and the RCON / admin console commands, all on
 // the game thread.
 
 #include "API/ARK/Ark.h"
@@ -43,6 +45,7 @@
 #include <vector>
 
 #include "EngineBridge.h"
+#include "GridUpdate.h"
 #include "PerfLogic.h"
 #include "PluginGuards.h"
 #include "Profiler.h"
@@ -618,6 +621,38 @@ namespace
 		g_next_stats = g_clock + g_settings.stats_seconds;
 	}
 
+	std::unique_ptr<GridUpdate::Throttle> g_grid;   // reset in Plugin_Unload
+
+	// Installs, changes or removes the replication grid throttle to match the settings.
+	void ApplyGridSetting()
+	{
+		const int frames = g_settings.grid_update_frames;
+		if (frames <= 1)
+		{
+			if (g_grid)
+				Log::GetLog()->info("Replication grid: positions updated every frame again");
+			g_grid.reset();
+			return;
+		}
+		if (!GridUpdate::g_checked)
+		{
+			Log::GetLog()->error("Replication.GridUpdate_Frames was turned on after the plugin loaded; reload the plugin itself (not only its config) to use it");
+			return;
+		}
+		try
+		{
+			if (g_grid)
+				g_grid->SetFrames(frames);
+			else
+				g_grid = std::make_unique<GridUpdate::Throttle>(frames);
+			Log::GetLog()->info("Replication grid: positions updated every {} frames", frames);
+		}
+		catch (const std::exception& exception)
+		{
+			Log::GetLog()->error("Replication grid: left as it was: {}", exception.what());
+		}
+	}
+
 	bool ReloadSettings(std::string& error)
 	{
 		Settings loaded;
@@ -834,7 +869,12 @@ namespace
 	{
 		std::string error;
 		if (ReloadSettings(error))
+		{
+			ApplyGridSetting();
+			if (g_settings.grid_update_frames > 1 && !g_grid)
+				return PROJECT_NAME ": config reloaded, but Replication.GridUpdate_Frames is not active; the API log says why";
 			return PROJECT_NAME ": config reloaded";
+		}
 		Log::GetLog()->error("Config reload failed: {}", error);
 		return PROJECT_NAME ": reload failed - " + error;
 	}
@@ -845,7 +885,10 @@ namespace
 		const Perf::Snapshot snapshot = TakeSnapshot(mode == "json" || mode == "verbose");
 		if (mode == "json")
 			return Perf::StatsJson(snapshot).dump();
-		return Perf::FormatStatsText(snapshot, mode == "verbose");
+		std::string text = Perf::FormatStatsText(snapshot, mode == "verbose");
+		if (g_grid)
+			text += "\n" + g_grid->Describe();
+		return text;
 	}
 
 	std::string CmdForceGC(const std::vector<std::string>& args)
@@ -1061,9 +1104,14 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	// worked around by turning it off instead of losing the whole plugin.
 	if (g_settings.profiler)
 	{
-		Profiler::RequireSymbols();
+		Profiler::RequireSymbols(g_settings.profiler_replication);
 		g_profiler_available = true;
 	}
+
+	// Checked with the profiler's too, so the setting can be turned on later by a config reload.
+	if (g_settings.grid_update_frames > 1 || (g_settings.profiler && g_settings.profiler_replication))
+		GridUpdate::RequireSymbols();
+	ApplyGridSetting();
 
 	for (const CommandEntry& command : kCommands)
 	{
@@ -1081,6 +1129,7 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 		return;
 	g_registrations.clear(); // removes the commands and the timer
 	g_capture.reset();       // a running capture is dropped: its hooks are removed, nothing is written
+	g_grid.reset();          // the engine updates its grid every frame again
 	g_requested_capture = 0;
 	g_profiler_available = false;
 

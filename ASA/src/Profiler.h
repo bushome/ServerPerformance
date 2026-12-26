@@ -4,8 +4,8 @@
 //
 // While a capture runs, a handful of engine functions are hooked and every call to them on the game
 // thread is timed: actor and component ticks (grouped by class), UObject::ProcessEvent (Blueprint
-// events and RPCs, grouped by function), replication, garbage collection and purging, the navigation
-// system and tickable objects. Other plugins' tick and timer callbacks are timed too, by replacing
+// events and RPCs, grouped by function), replication and its stages, garbage collection and purging,
+// the navigation system and tickable objects. Other plugins' tick and timer callbacks are timed too, by replacing
 // them with timed wrappers for the length of the capture (PluginCallbacks.h). The counting itself is
 // in ProfileLogic.h.
 //
@@ -23,6 +23,7 @@
 
 #include <intrin.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <ctime>
@@ -69,7 +70,33 @@ namespace Profiler
 		"UObjectBase.ClassPrivate",
 	};
 
-	inline void RequireSymbols()
+	// The stages of the replication graph ARK replicates through, only needed with
+	// Profiler.TimeReplicationStages.
+	inline constexpr const char* kRepConnection = "UNetReplicationGraphConnection.PrepareForReplication()";
+	inline constexpr const char* kRepGrid = "UReplicationGraphNode_GridSpatialization2D.PrepareForReplication()";
+	inline constexpr const char* kRepGatherGrid = "UReplicationGraphNode_GridSpatialization2D.GatherActorListsForConnection(FConnectionGatherActorListParameters&)";
+	inline constexpr const char* kRepGatherDormant = "UShooterGraphNode_DormantSpatialGrid.GatherActorListsForConnection(FConnectionGatherActorListParameters&)";
+	inline constexpr const char* kRepGatherStaggered = "UShooterGraphNode_StaggeredByDistance.GatherActorListsForConnection(FConnectionGatherActorListParameters&)";
+	inline constexpr const char* kRepGatherDefault = "UShooterGraphNode_Default.GatherActorListsForConnection(FConnectionGatherActorListParameters&)";
+	inline constexpr const char* kRepGatherTeam = "UShooterGraphNode_TeamAlwaysRelevant.GatherActorListsForConnection(FConnectionGatherActorListParameters&)";
+	inline constexpr const char* kRepSort = "UReplicationGraph.ReplicateActorListsForConnections_Default(UNetReplicationGraphConnection*,FGatheredReplicationActorLists&,TArray<FNetViewer,TSizedInlineAllocator<4,32,TSizedDefaultAllocator<32>>>&)";
+	inline constexpr const char* kRepSend = "UShooterReplicationGraph.ReplicateActorsForConnection(UNetConnection*,FPerConnectionActorInfoMap&,UNetReplicationGraphConnection*,unsignedint)";
+	inline constexpr const char* kRepPreUpdate = "AActor.CallPreReplication(UNetDriver*)";
+	inline constexpr const char* kRepActor = "UActorChannel.ReplicateActor()";
+
+	inline constexpr const char* kReplicationFunctions[] = { kRepConnection, kRepGrid, kRepGatherGrid, kRepGatherDormant,
+		kRepGatherStaggered, kRepGatherDefault, kRepGatherTeam, kRepSort, kRepSend, kRepPreUpdate, kRepActor };
+	inline constexpr const char* kDriverField = "UNetDriver.ReplicationDriver";
+	inline constexpr const char* kSortedField = "UReplicationGraph.PrioritizedReplicationList";
+	inline constexpr const char* kSortedItemsField = "FPrioritizedRepList.Items";
+	inline constexpr const char* kGridActorsField = "UReplicationGraphNode_GridSpatialization2D.DynamicSpatializedActors";
+	inline constexpr const char* kGridNextField = "UReplicationGraphNode_GridSpatialization2D.StaticSpatializedActors";
+	inline constexpr const char* kChannelActorField = "UActorChannel.Actor";
+	inline constexpr const char* kReplicationFields[] = { kDriverField, kSortedField, kSortedItemsField, kGridActorsField, kGridNextField, kChannelActorField };
+
+	inline bool g_replication_checked = false;   // the names above were checked when the plugin loaded
+
+	inline void RequireSymbols(bool replication_stages)
 	{
 		for (const char* name : kFunctions)
 			(void)GetAddress(std::string(name));
@@ -77,6 +104,13 @@ namespace Profiler
 			(void)GetDataAddress(std::string(name));
 		for (const char* name : kFields)
 			(void)GetAddress(static_cast<const void*>(nullptr), std::string(name));
+		if (!replication_stages)
+			return;
+		for (const char* name : kReplicationFunctions)
+			(void)GetAddress(std::string(name));
+		for (const char* name : kReplicationFields)
+			(void)GetAddress(static_cast<const void*>(nullptr), std::string(name));
+		g_replication_checked = true;
 	}
 
 	namespace Detail
@@ -90,6 +124,10 @@ namespace Profiler
 		inline DWORD64 g_actor_target = 0;       // field offsets, looked up once per capture
 		inline DWORD64 g_component_target = 0;
 		inline DWORD64 g_class = 0;
+		inline DWORD64 g_replication_driver = 0; // these are set only when replication stages are timed
+		inline DWORD64 g_sorted_items = 0;
+		inline DWORD64 g_grid_actors = 0;
+		inline DWORD64 g_channel_actor = 0;
 
 		inline Prof::Ticks Now() { return __rdtsc(); }
 
@@ -222,6 +260,8 @@ namespace Profiler
 		int __fastcall Hook_UNetDriver_ServerReplicateActors(void* driver, float delta)
 		{
 			const Scope scope(Prof::Kind::Replication, nullptr, nullptr);
+			if (g_replication_driver != 0 && Recording())
+				g_recorder->Replication().has_driver = PointerAt(driver, g_replication_driver) != nullptr;
 			return UNetDriver_ServerReplicateActors_original(driver, delta);
 		}
 
@@ -247,6 +287,152 @@ namespace Profiler
 		{
 			const Scope scope(Prof::Kind::Tickables, nullptr, nullptr);
 			FTickableGameObject_TickObjects_original(world, tick_type, paused, delta);
+		}
+
+		// ----------------------------------------------------------------------------------------
+		// Replication stages. All run inside UNetDriver::ServerReplicateActors: the grids once per
+		// frame, the rest once per player.
+		// ----------------------------------------------------------------------------------------
+
+		DECLARE_HOOK(UNetReplicationGraphConnection_Prepare, bool, void*);
+		DECLARE_HOOK(GridSpatialization2D_Prepare, void, UObject*);
+		DECLARE_HOOK(GridSpatialization2D_Gather, void, UObject*, void*);
+		DECLARE_HOOK(DormantSpatialGrid_Gather, void, UObject*, void*);
+		DECLARE_HOOK(StaggeredByDistance_Gather, void, UObject*, void*);
+		DECLARE_HOOK(DefaultNode_Gather, void, UObject*, void*);
+		DECLARE_HOOK(TeamAlwaysRelevant_Gather, void, UObject*, void*);
+		DECLARE_HOOK(UReplicationGraph_ReplicateLists, void, void*, void*, void*, void*);
+		DECLARE_HOOK(UShooterReplicationGraph_ReplicateActors, void, void*, void*, void*, void*, unsigned int);
+		DECLARE_HOOK(AActor_CallPreReplication, void, UObject*, void*);
+		DECLARE_HOOK(UActorChannel_ReplicateActor, long long, void*);
+
+		// One element of a grid's map of actors: TTuple<AActor*, FCachedDynamicActorInfo> and the set's
+		// two hash fields. Only the actor is read.
+		struct GridElement
+		{
+			UObject* actor;
+			char info[56];
+		};
+		static_assert(sizeof(GridElement) == 64);
+		using GridActors = TSparseArray<GridElement>;   // a TMap is its set's sparse array, then the hash
+
+		// Counts what a grid just walked. The time it takes is reported as overhead, not as
+		// replication. Never throws.
+		inline void CountGrid(const UObject* grid) noexcept
+		{
+			if (!Recording() || grid == nullptr || g_grid_actors == 0)
+				return;
+			const Prof::Ticks start = Now();
+			Prof::Recorder& recorder = *g_recorder;
+			try
+			{
+				Prof::ReplicationCounts& counts = recorder.Replication();
+				Prof::ReplicationCounts::Grid& totals = counts.grids[ClassOf(grid)];
+				const auto& actors = *reinterpret_cast<const GridActors*>(reinterpret_cast<const char*>(grid) + g_grid_actors);
+				totals.walked += static_cast<std::uint64_t>((std::max)(actors.Num(), 0));
+				if (!std::exchange(totals.classes_counted, true))
+				{
+					for (int i = 0; i < actors.GetMaxIndex(); ++i)
+					{
+						const UClass* type = actors.IsAllocated(i) ? ClassOf(actors[i].actor) : nullptr;
+						if (type == nullptr)
+							continue;
+						Prof::ReplicationCounts::ClassCount& entry = counts.classes[type];
+						if (entry.actors++ == 0)
+							entry.name = PathOf(type);
+					}
+				}
+			}
+			catch (...)
+			{
+				// Counting is extra: the engine carries on whatever happens here.
+			}
+			recorder.AddOverhead(Now() - start);
+		}
+
+		// The class of a graph node, which is what its time is grouped by.
+		inline const UClass* NodeClass(const UObject* node) { return Recording() ? ClassOf(node) : nullptr; }
+
+		bool __fastcall Hook_UNetReplicationGraphConnection_Prepare(void* connection)
+		{
+			const Scope scope(Prof::Kind::RepConnection, nullptr, nullptr);
+			return UNetReplicationGraphConnection_Prepare_original(connection);
+		}
+
+		void __fastcall Hook_GridSpatialization2D_Prepare(UObject* node)
+		{
+			{
+				const UClass* type = NodeClass(node);
+				const Scope scope(Prof::Kind::RepGrid, type, type);
+				GridSpatialization2D_Prepare_original(node);
+			}
+			CountGrid(node);   // after the walk, which drops the actors that are gone
+		}
+
+		void __fastcall Hook_GridSpatialization2D_Gather(UObject* node, void* parameters)
+		{
+			const UClass* type = NodeClass(node);
+			const Scope scope(Prof::Kind::RepGather, type, type);
+			GridSpatialization2D_Gather_original(node, parameters);
+		}
+
+		void __fastcall Hook_DormantSpatialGrid_Gather(UObject* node, void* parameters)
+		{
+			const UClass* type = NodeClass(node);
+			const Scope scope(Prof::Kind::RepGather, type, type);
+			DormantSpatialGrid_Gather_original(node, parameters);
+		}
+
+		void __fastcall Hook_StaggeredByDistance_Gather(UObject* node, void* parameters)
+		{
+			const UClass* type = NodeClass(node);
+			const Scope scope(Prof::Kind::RepGather, type, type);
+			StaggeredByDistance_Gather_original(node, parameters);
+		}
+
+		void __fastcall Hook_DefaultNode_Gather(UObject* node, void* parameters)
+		{
+			const UClass* type = NodeClass(node);
+			const Scope scope(Prof::Kind::RepGather, type, type);
+			DefaultNode_Gather_original(node, parameters);
+		}
+
+		void __fastcall Hook_TeamAlwaysRelevant_Gather(UObject* node, void* parameters)
+		{
+			const UClass* type = NodeClass(node);
+			const Scope scope(Prof::Kind::RepGather, type, type);
+			TeamAlwaysRelevant_Gather_original(node, parameters);
+		}
+
+		void __fastcall Hook_UReplicationGraph_ReplicateLists(void* graph, void* connection, void* gathered, void* viewers)
+		{
+			const Scope scope(Prof::Kind::RepSort, nullptr, nullptr);
+			UReplicationGraph_ReplicateLists_original(graph, connection, gathered, viewers);
+		}
+
+		void __fastcall Hook_UShooterReplicationGraph_ReplicateActors(void* graph, void* connection, void* actor_infos, void* manager, unsigned int frame)
+		{
+			const Scope scope(Prof::Kind::RepSend, nullptr, nullptr);
+			if (g_sorted_items != 0 && Recording())
+			{
+				const auto& sorted = *reinterpret_cast<const TArray<void*>*>(static_cast<const char*>(graph) + g_sorted_items);
+				g_recorder->Replication().sorted += static_cast<std::uint64_t>((std::max)(sorted.Num(), 0));
+			}
+			UShooterReplicationGraph_ReplicateActors_original(graph, connection, actor_infos, manager, frame);
+		}
+
+		void __fastcall Hook_AActor_CallPreReplication(UObject* actor, void* driver)
+		{
+			const UClass* owner = Recording() ? ClassOf(actor) : nullptr;
+			const Scope scope(Prof::Kind::RepPreUpdate, owner, owner);
+			AActor_CallPreReplication_original(actor, driver);
+		}
+
+		long long __fastcall Hook_UActorChannel_ReplicateActor(void* channel)
+		{
+			const UClass* owner = Recording() ? ClassOf(PointerAt(channel, g_channel_actor)) : nullptr;
+			const Scope scope(Prof::Kind::RepActor, owner, owner);
+			return UActorChannel_ReplicateActor_original(channel);
 		}
 
 		inline std::string UtcStamp()
@@ -366,8 +552,24 @@ namespace Profiler
 					plugin_note_ = "Plugin callbacks were not timed: " + plugins_->Problem() + "\n";
 			}
 
+			const bool stages = settings.profiler_replication && g_replication_checked;
+			if (settings.profiler_replication && !stages)
+				replication_note_ = "Replication stages were not timed: TimeReplicationStages was turned on after the plugin loaded; reload the plugin itself (not only its config)\n";
+			auto stage_field = [stages](const char* name) { return stages ? GetAddress(static_cast<const void*>(nullptr), name) : DWORD64{ 0 }; };
+			Detail::g_replication_driver = stage_field(kDriverField);
+			Detail::g_sorted_items = stages ? stage_field(kSortedField) + stage_field(kSortedItemsField) : 0;
+			Detail::g_grid_actors = stage_field(kGridActorsField);
+			Detail::g_channel_actor = stage_field(kChannelActorField);
+			// The actors are read only while the map still has the size this was written for.
+			if (stages && stage_field(kGridNextField) - Detail::g_grid_actors != sizeof(TSet<int>))
+			{
+				Detail::g_grid_actors = 0;
+				replication_note_ = "Actors in the replication grids were not counted: their layout changed with a game update\n";
+			}
+			recorder_->Replication().stages_timed = stages;
+
 			using namespace Detail;
-			hooks_.reserve(8);
+			hooks_.reserve(19);
 			hooks_.emplace_back(kActorTick, &Hook_FActorTickFunction_ExecuteTick, &FActorTickFunction_ExecuteTick_original);
 			hooks_.emplace_back(kComponentTick, &Hook_FActorComponentTickFunction_ExecuteTick, &FActorComponentTickFunction_ExecuteTick_original);
 			if (settings.profiler_events)
@@ -377,6 +579,21 @@ namespace Profiler
 			hooks_.emplace_back(kPurge, &Hook_Global_IncrementalPurgeGarbage, &Global_IncrementalPurgeGarbage_original);
 			hooks_.emplace_back(kNavigation, &Hook_UNavigationSystemV1_Tick, &UNavigationSystemV1_Tick_original);
 			hooks_.emplace_back(kTickables, &Hook_FTickableGameObject_TickObjects, &FTickableGameObject_TickObjects_original);
+
+			if (stages)
+			{
+				hooks_.emplace_back(kRepConnection, &Hook_UNetReplicationGraphConnection_Prepare, &UNetReplicationGraphConnection_Prepare_original);
+				hooks_.emplace_back(kRepGrid, &Hook_GridSpatialization2D_Prepare, &GridSpatialization2D_Prepare_original);
+				hooks_.emplace_back(kRepGatherGrid, &Hook_GridSpatialization2D_Gather, &GridSpatialization2D_Gather_original);
+				hooks_.emplace_back(kRepGatherDormant, &Hook_DormantSpatialGrid_Gather, &DormantSpatialGrid_Gather_original);
+				hooks_.emplace_back(kRepGatherStaggered, &Hook_StaggeredByDistance_Gather, &StaggeredByDistance_Gather_original);
+				hooks_.emplace_back(kRepGatherDefault, &Hook_DefaultNode_Gather, &DefaultNode_Gather_original);
+				hooks_.emplace_back(kRepGatherTeam, &Hook_TeamAlwaysRelevant_Gather, &TeamAlwaysRelevant_Gather_original);
+				hooks_.emplace_back(kRepSort, &Hook_UReplicationGraph_ReplicateLists, &UReplicationGraph_ReplicateLists_original);
+				hooks_.emplace_back(kRepSend, &Hook_UShooterReplicationGraph_ReplicateActors, &UShooterReplicationGraph_ReplicateActors_original);
+				hooks_.emplace_back(kRepPreUpdate, &Hook_AActor_CallPreReplication, &AActor_CallPreReplication_original);
+				hooks_.emplace_back(kRepActor, &Hook_UActorChannel_ReplicateActor, &UActorChannel_ReplicateActor_original);
+			}
 
 			// Everything is installed: start recording. Nothing after this line throws.
 			Detail::g_recorder = recorder_.get();
@@ -416,7 +633,7 @@ namespace Profiler
 			if (cpu_ms >= 200.0 && start_cycles_ != 0 && end_cycles > start_cycles_)
 				report.cycles_per_ms = static_cast<double>(end_cycles - start_cycles_) / cpu_ms;
 
-			std::string summary = Prof::FormatSummary(*recorder_, report, summary_rows_) + plugin_note_;
+			std::string summary = Prof::FormatSummary(*recorder_, report, summary_rows_) + plugin_note_ + replication_note_;
 			return std::make_shared<const Reports>(std::move(recorder_), report, std::move(summary), folder);
 		}
 
@@ -451,6 +668,7 @@ namespace Profiler
 		std::chrono::steady_clock::time_point started_;
 		std::unique_ptr<Prof::Recorder> recorder_;
 		std::string plugin_note_;
+		std::string replication_note_;
 		std::unique_ptr<PluginCallbacks<Detail::Scope>> plugins_;
 		std::vector<PluginGuards::HookGuard> hooks_;   // last: removed first
 	};

@@ -39,6 +39,13 @@ namespace Prof
 		Tickables,        // FTickableGameObject: subsystems and other non-actor tickers
 		PluginTick,       // a plugin's every-frame callback, keyed by the callback
 		PluginTimer,      // a plugin's one-second callback, keyed by the callback
+		RepConnection,    // replication graph: getting a player's connection ready
+		RepGrid,          // replication graph: updating the position of every actor in a grid, keyed by the grid's class
+		RepGather,        // replication graph: collecting the actors around a player, keyed by the node's class
+		RepSort,          // replication graph: distance, frequency and priority of what was collected, per player
+		RepSend,          // replication graph: going through the sorted actors, per player
+		RepPreUpdate,     // an actor's own preparation for its update, keyed by the actor's class
+		RepActor,         // sending one actor to one player, keyed by the actor's class
 		Count
 	};
 
@@ -56,6 +63,13 @@ namespace Prof
 		case Kind::Tickables: return "Tickables";
 		case Kind::PluginTick: return "PluginTick";
 		case Kind::PluginTimer: return "PluginTimer";
+		case Kind::RepConnection: return "RepConnection";
+		case Kind::RepGrid: return "RepGrid";
+		case Kind::RepGather: return "RepGather";
+		case Kind::RepSort: return "RepSort";
+		case Kind::RepSend: return "RepSend";
+		case Kind::RepPreUpdate: return "RepPreUpdate";
+		case Kind::RepActor: return "RepActor";
 		default: return "?";
 		}
 	}
@@ -82,6 +96,43 @@ namespace Prof
 		std::string name;
 		std::string plugin;   // the plugin it belongs to; empty for anything but plugin callbacks
 		Stat stat;
+	};
+
+	// How many actors replication handled. The grids are counted on every pass; what is in them, by
+	// class, only once per capture, because looking at every actor takes several ms.
+	struct ReplicationCounts
+	{
+		struct ClassCount
+		{
+			std::string name;
+			std::uint64_t actors = 0;
+		};
+
+		struct Grid
+		{
+			std::uint64_t walked = 0;   // actors walked, over all passes
+			bool classes_counted = false;
+		};
+
+		bool stages_timed = false;       // the capture hooked the stages
+		bool has_driver = false;         // the server replicates through a replication graph
+		std::uint64_t sorted = 0;        // actors left to send after sorting, over all players and passes
+		std::unordered_map<const void*, Grid> grids;          // by the grid's class, like the RepGrid entries
+		std::unordered_map<const void*, ClassCount> classes;  // actors in all grids together
+
+		// Classes in the grids, most common first.
+		std::vector<const ClassCount*> MostCommon() const
+		{
+			std::vector<const ClassCount*> order;
+			order.reserve(classes.size());
+			for (const auto& item : classes)
+				order.push_back(&item.second);
+			std::sort(order.begin(), order.end(), [](const ClassCount* a, const ClassCount* b)
+				{
+					return a->actors != b->actors ? a->actors > b->actors : a->name < b->name;
+				});
+			return order;
+		}
 	};
 
 	struct TraceEvent
@@ -232,6 +283,9 @@ namespace Prof
 				stack_[depth_ - 1].child += ticks;
 		}
 
+		ReplicationCounts& Replication() { return replication_; }
+		const ReplicationCounts& Replication() const { return replication_; }
+
 		std::size_t Depth() const { return depth_; }
 		const std::vector<Entry>& Entries() const { return entries_; }
 		const std::vector<FrameRecord>& WorstFrames() const { return worst_; }
@@ -299,6 +353,7 @@ namespace Prof
 		}
 
 		Options options_;
+		ReplicationCounts replication_;
 		Ticks capture_start_ = 0;
 		std::vector<Entry> entries_;
 		std::unordered_map<KeyType, std::uint32_t, KeyHash> index_;
@@ -431,6 +486,9 @@ namespace Prof
 			out += ',' + Fixed(Ms(e.stat.longest, report.ticks_per_ms), 3);
 			out += '\n';
 		}
+		// The classes in the replication grids: one count, no times.
+		for (const ReplicationCounts::ClassCount* c : recorder.Replication().MostCommon())
+			out += "RepInGrid," + CsvField(c->name) + ',' + std::to_string(c->actors) + ",,,,,,\n";
 		return out;
 	}
 
@@ -442,6 +500,111 @@ namespace Prof
 			if (e.kind < Kind::Count)
 				totals[static_cast<std::size_t>(e.kind)] += e.stat.exclusive;
 		return totals;
+	}
+
+	// One kind added up over all its keys.
+	inline Stat TotalOfKind(const Recorder& recorder, Kind kind)
+	{
+		Stat total;
+		for (const Entry& e : recorder.Entries())
+		{
+			if (e.kind != kind)
+				continue;
+			total.calls += e.stat.calls;
+			total.inclusive += e.stat.inclusive;
+			total.exclusive += e.stat.exclusive;
+			total.longest = (std::max)(total.longest, e.stat.longest);
+		}
+		return total;
+	}
+
+	// "BP_Thing_C" for "/Game/Mods/.../BP_Thing.BP_Thing_C".
+	inline std::string ShortName(const std::string& path)
+	{
+		const std::size_t dot = path.find_last_of("./");
+		return dot == std::string::npos ? path : path.substr(dot + 1);
+	}
+
+	// The replication part of the summary: time by stage, how many actors each stage handled, and the
+	// classes behind them. Empty if the stages weren't timed or nothing replicated.
+	inline std::string FormatReplication(const Recorder& recorder, const Report& report, int top)
+	{
+		const ReplicationCounts& rep = recorder.Replication();
+		const Stat all = TotalOfKind(recorder, Kind::Replication);
+		const std::uint64_t frames = recorder.FramesFinished();
+		if (!rep.stages_timed || all.calls == 0 || frames == 0)
+			return {};
+		const double tpm = report.ticks_per_ms;
+		const double per = 1.0 / static_cast<double>(frames);
+		const auto rows = static_cast<std::size_t>((std::max)(top, 0));
+		auto line = [&](Ticks ticks, Ticks longest, const std::string& label)
+			{
+				return "  " + Fixed(Ms(ticks, tpm) * per, 3) + "  " + Fixed(Ms(longest, tpm), 2) + "  " + label + "\n";
+			};
+
+		std::string out = "Replication by stage (ms per frame, longest call ms):\n";
+		out += line(all.inclusive, all.longest, "all of it");
+		const Stat grid = TotalOfKind(recorder, Kind::RepGrid);
+		const Stat gather = TotalOfKind(recorder, Kind::RepGather);
+		const Stat sort = TotalOfKind(recorder, Kind::RepSort);
+		if (grid.calls + gather.calls + sort.calls == 0)
+		{
+			out += rep.has_driver
+				? "  No stage was seen (nobody connected, or the engine no longer calls them separately).\n"
+				: "  The server doesn't use a replication graph, so there is no breakdown.\n";
+			return out;
+		}
+		const Stat connection = TotalOfKind(recorder, Kind::RepConnection);
+		const Stat send = TotalOfKind(recorder, Kind::RepSend);
+		const Stat pre = TotalOfKind(recorder, Kind::RepPreUpdate);
+		const Stat actor = TotalOfKind(recorder, Kind::RepActor);
+
+		// Gather nodes call each other and sorting ends by sending, so those two use exclusive time.
+		out += line(connection.exclusive, connection.longest, "connections: get each player's connection ready");
+		out += line(grid.exclusive, grid.longest, "grid: update the position of every actor in it, near a player or not");
+		for (std::uint32_t index : ByExclusive(recorder))
+		{
+			const Entry& e = recorder.Entries()[index];
+			if (e.kind != Kind::RepGrid || e.stat.calls == 0)
+				continue;
+			const auto it = rep.grids.find(e.key);
+			const double walked = it == rep.grids.end() ? 0.0 : static_cast<double>(it->second.walked) / static_cast<double>(e.stat.calls);
+			out += line(e.stat.exclusive, e.stat.longest, "  " + ShortName(e.name) + ", " + Fixed(walked, 0) + " actors");
+		}
+		out += line(gather.exclusive, gather.longest, "gather: collect the actors around each player");
+		out += "  " + Fixed(Ms(sort.exclusive, tpm) * per, 3) + "  -  sort: distance, frequency and priority for each player\n";
+		out += line(send.inclusive, send.longest, "send: go through the sorted actors for each player");
+		out += line(pre.inclusive, pre.longest, "  of which the actors' own preparation");
+		out += line(actor.inclusive, actor.longest, "  of which updating the actors");
+		out += "  " + Fixed(Ms(all.exclusive, tpm) * per, 3) + "  -  anything else\n";
+		out += "Per frame, over all players: " + Fixed(static_cast<double>(rep.sorted) * per, 0) + " actors to send, "
+			+ Fixed(static_cast<double>(actor.calls) * per, 0) + " updates made\n";
+
+		const std::vector<const ReplicationCounts::ClassCount*> common = rep.MostCommon();
+		if (!common.empty())
+		{
+			std::uint64_t total = 0;
+			for (const ReplicationCounts::ClassCount* c : common)
+				total += c->actors;
+			out += "Most common in the grids (counted once, " + std::to_string(total) + " actors of " + std::to_string(common.size()) + " classes):\n";
+			for (std::size_t i = 0; i < common.size() && i < rows; ++i)
+				out += "  " + std::to_string(common[i]->actors) + "  " + common[i]->name + "\n";
+		}
+
+		std::size_t shown = 0;
+		for (std::uint32_t index : ByExclusive(recorder))
+		{
+			const Entry& e = recorder.Entries()[index];
+			if (e.kind != Kind::RepActor || e.stat.calls == 0)
+				continue;
+			if (shown >= rows)
+				break;
+			if (shown++ == 0)
+				out += "Most time spent updating (ms per frame, updates per frame, longest ms):\n";
+			out += "  " + Fixed(Ms(e.stat.exclusive, tpm) * per, 3) + "  " + Fixed(static_cast<double>(e.stat.calls) * per, 1)
+				+ "  " + Fixed(Ms(e.stat.longest, tpm), 2) + "  " + e.name + "\n";
+		}
+		return out;
 	}
 
 	// The text for the command reply and the logs.
@@ -493,6 +656,7 @@ namespace Prof
 			out += "  " + Fixed(Ms(e.stat.exclusive, tpm) * per, 3) + "  " + Fixed(static_cast<double>(e.stat.calls) * per, 1)
 				+ "  " + Fixed(Ms(e.stat.longest, tpm), 2) + "  " + KindName(e.kind) + " " + e.name + "\n";
 		}
+		out += FormatReplication(recorder, report, (std::min)(top, 10));
 		const std::vector<PluginTotal> plugins = PluginTotals(recorder);
 		if (!plugins.empty())
 		{

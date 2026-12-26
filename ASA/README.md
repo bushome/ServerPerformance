@@ -7,9 +7,9 @@ collections** on a schedule, can lower how often **structures replicate**, and r
 
 ## How it works
 
-Apart from the profiler, there are no hooks. Everything runs from AsaApi's one-second timer and the
-commands, on the game thread. The profiler hooks a few engine functions only while a capture runs
-(see [Profiler](#profiler)).
+Nearly everything runs from AsaApi's one-second timer and the commands, on the game thread. There are two
+exceptions that hook engine functions: `Replication.GridUpdate_Frames`, only while it is above 1 (see
+[Replication](#replication)), and the profiler, only while a capture runs (see [Profiler](#profiler)).
 
 - **Console variables.** Once the server has a world loaded, each entry under `ConsoleVariables` is set
   through the engine's own console-command handling. The plugin then reads the variable back and logs one
@@ -147,7 +147,7 @@ ready to try (remove the `//`, copy into `config.json`, reload):
 
 | Variable | Suggested | What it does |
 |---|---|---|
-| `net.UseAdaptiveNetUpdateFrequency` | `1` | Actors that aren't changing are checked for updates less often, down to their minimum rate. Less replication CPU with many actors. Also what makes `Structures.MinNetUpdateFrequency` do anything. |
+| `net.UseAdaptiveNetUpdateFrequency` | leave alone | Does nothing on ARK: the server replicates through a replication graph, which doesn't read it. |
 | `gc.LowMemory.MemoryThresholdMB` | `16384` | Below this much free memory, the engine collects at the low-memory interval instead. As far as can be told from engine source this is the machine's free memory (shared by all servers on the box), the "machine ... free" figure in Stats. |
 | `gc.LowMemory.TimeBetweenPurgingPendingKillObjects` | `10` | Seconds between collections while in low-memory mode (engine default 30). |
 | `gc.AllowIncrementalReachability`, `gc.AllowIncrementalGather`, `gc.IncrementalReachabilityTimeLimit` | `1`, `1`, `0.002` | **Experimental in the engine.** Spreads each collection's marking over several frames to remove GC stutter. Epic warns that game code holding object references the old way can have objects collected while still in use; ARK and every mod would have to comply. Test server only, with the full mod list, watching for crashes, vanishing items or dinos, or tames turning wild. |
@@ -258,7 +258,7 @@ server); "not read" means nobody has checked it yet, so run that command to see 
 | Variable | ARK value | Shipped | What it does | Finding |
 |---|---|---|---|---|
 | `t.MaxFPS` | 0 (no cap) | **30** | Server frame-rate cap. | Holds a steady 29.9 on Lost Colony. |
-| `net.UseAdaptiveNetUpdateFrequency` | not read | - | Replicate idle actors less often. Also what makes `Structures.MinNetUpdateFrequency` do anything. | Untested. Commented example in `config.commented.json`. |
+| `net.UseAdaptiveNetUpdateFrequency` | not read | - | Replicate idle actors less often. | No effect: ARK's replication graph doesn't read it. |
 | `p.Chaos.MaxSubSteps` | does not exist | - | (Physics substeps in other games.) | Not a console variable in ASA. |
 
 **Network limits (Engine.ini settings, not console variables)**
@@ -279,9 +279,28 @@ line in `ServerPerformance.Stats` shows whether players are hitting their limit 
 |---|---|---|
 | `Enabled` | `false` | Turn the structure pass on. Test on a test server first: a lowered structure's changes reach players later. |
 | `NetUpdateFrequency` | `0.2` | Updates per second for structures above this (0.2 = every 5 s). 0.01 to 100. |
-| `MinNetUpdateFrequency` | `0.1` | Lowest rate the engine's adaptive replication may use. Kept at or below `NetUpdateFrequency`. |
+| `MinNetUpdateFrequency` | `0.1` | Lowest rate the engine's adaptive replication may use. ARK's replication graph doesn't read it, so it has no effect. Kept at or below `NetUpdateFrequency`. |
 | `CheckInterval_Seconds` | `300` | Seconds between passes (picks up newly placed structures). 10 to 86400. |
 | `ExcludeClassesContaining` | turrets, doors, gates, elevators, lifts, teleporters, transmitters | Structures whose class path contains any of these (not case-sensitive) are left alone. |
+
+### Replication
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `GridUpdate_Frames` | `1` | Refresh the replication graph's grid of moving actors every this many frames. `1` = every frame, the engine's own behaviour, with no hook. 1 to 10. |
+
+The server keeps a grid of its creatures to work out which ones are near which player. The engine goes
+through every creature in it every frame to refresh it, wherever the players are, so on a map with
+tens of thousands of creatures it can be most of the cost of replication. A
+[profiler](#profiler) capture shows it as `grid` under "Replication by stage".
+
+With `3`, two refreshes out of three are skipped. A creature that spawns or comes into a player's range can
+show up two frames later. Creatures already in view are still sent as before. The frame that does the
+refresh costs the same as without the setting, so the average falls but the longest frames don't. No
+refresh is skipped while the engine is still destroying objects after a garbage collection.
+
+It can be changed or turned off with `ServerPerformance.Reload`. `ServerPerformance.Stats` shows how many
+refreshes were skipped.
 
 ### Stats
 
@@ -304,6 +323,7 @@ line in `ServerPerformance.Stats` shows whether players are hitting their limit 
 | `MaxCapture_Seconds` | `600` | Longest capture the command accepts. 5 to 3600. |
 | `TimeBlueprintEvents` | `true` | Also time `UObject::ProcessEvent`, where Blueprint events (ReceiveTick, timers, custom events) and RPCs run. This is what names mod Blueprints. It is the busiest hook, so `false` lowers the overhead. |
 | `TimePluginCallbacks` | `true` | Also time the every-frame and one-second callbacks of the other plugins, so the summary shows what each plugin costs by name. |
+| `TimeReplicationStages` | `true` | Also time each stage of replication, count the actors it handles and name the classes behind them. It times every actor sent, so `false` lowers the overhead with many players on. Turning it on needs the plugin reloaded, not only its config. |
 | `TraceSlowestFrames` | `10` | Slowest frames written to the trace file with every timed call in them. `0` = no trace file. |
 | `TraceMinCall_Microseconds` | `50` | Shortest call written to the trace. Shorter calls still count in the summary and the CSV. |
 | `SummaryRows` | `15` | Rows in the summary's top list. The CSV always has every row. |
@@ -329,6 +349,10 @@ everything inside it) and exclusive time (minus the timed calls inside it):
 | `Tickables` | `FTickableGameObject::TickObjects` | - |
 | `PluginTick` | none: AsaApi's every-frame callbacks (if `TimePluginCallbacks`) | the callback (`Plugin: callback ID`) |
 | `PluginTimer` | none: AsaApi's one-second callbacks (if `TimePluginCallbacks`) | the callback (`Plugin: callback ID`) |
+| `RepConnection`, `RepSort`, `RepSend` | stages of `UReplicationGraph::ServerReplicateActors` (if `TimeReplicationStages`) | - |
+| `RepGrid`, `RepGather` | the graph's grids and gathering nodes (if `TimeReplicationStages`) | the node's class |
+| `RepPreUpdate` | `AActor::CallPreReplication` (if `TimeReplicationStages`) | the actor's class |
+| `RepActor` | `UActorChannel::ReplicateActor` (if `TimeReplicationStages`) | the actor's class |
 
 A Blueprint calling another Blueprint function stays inside the event that started it, so a heavy
 graph shows up as its event (often `ReceiveTick` or a timer), with the class path naming the mod.
@@ -347,13 +371,29 @@ AsaApi has no public way to list callbacks, so the profiler finds them in its me
 place with a callback of its own first. If an AsaApi update moves them, the summary says that plugin
 callbacks were not timed, and everything else works as before.
 
+**Replication.** ARK replicates through a replication graph. With players on, the summary splits it into
+its stages:
+
+- **grid**: once per frame, the graph updates the position of every actor in its grids, wherever the
+  players are and however rarely the actor is sent. High means too many actors in the world.
+- **gather**: for each player, it collects the actors in the grid cells around them, and those that are
+  always sent.
+- **sort**: for each player, it drops what is too far away or not due yet, and puts the rest in order.
+- **send**: for each player, it updates the actors in that order. High means particular classes are
+  expensive to send, and they are listed by name.
+
+Below that come the classes that fill the grids and the classes that took the most time to update. The
+grids' contents are counted once per capture, which takes several ms in that one frame; the CSV lists
+them as `RepInGrid` rows, with the number of actors under `calls`. While the stages are timed, the
+`Replication` row's exclusive time is only what is left outside them; its inclusive time is the total.
+
 **What you get.** When the capture ends (or `ServerPerformance.Profile stop`), the summary goes to
 the API log and the stats log, and three files go to `ArkApi/Plugins/ServerPerformance/Profiles`:
 
 - `Profile_<time>_UTC.txt`: the summary. Frames and their average and longest length, the game
   thread's CPU use over the capture (100% = one core flat out), how much of each frame's CPU the timed
-  calls account for, totals by kind, the top classes and functions by exclusive time, and the time
-  spent in each plugin's callbacks.
+  calls account for, totals by kind, the top classes and functions by exclusive time, replication by
+  stage, and the time spent in each plugin's callbacks.
 - `Profile_<time>_UTC.csv`: every class and function timed, with calls, exclusive and inclusive
   time (total and per frame) and its longest single call.
 - `Profile_<time>_UTC_slowest_frames.json`: the slowest frames with every timed call in them at
@@ -463,6 +503,7 @@ logic_tests.exe configs\config.commented.json --shipped
 |---|---|
 | `src\Main.cpp` | Timer, console-variable apply/reapply/restore, timed GC, structure pass, stats, commands. |
 | `src\EngineBridge.h` | Engine access for AsaApi: running console commands and capturing their output, GC requests, frame counter, UObject array, process memory, and the load-time symbol check. |
+| `src\GridUpdate.h` | The replication grid throttle: its hook and the checks that let an update run anyway. |
 | `src\PerfLogic.h` | Config parsing, name/value checks, reply parsing, tick-rate window, stats text. No game dependencies. |
 | `src\Profiler.h` | The profiler's hooks, game-thread filter and capture (installs the hooks, removes them, writes the reports). |
 | `src\PluginCallbacks.h` | Finds other plugins' tick and timer callbacks in AsaApi and wraps them with a timer during a capture. |

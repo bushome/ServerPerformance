@@ -20,7 +20,7 @@ rate, UObject counts, dino and structure counts, memory and network, on demand a
 with every server stall logged by time and length. `ServerPerformance.CVar` reads or sets any console
 variable live, so values can be tried on a running server before they go into the config.
 On ASA, `ServerPerformance.Profile` times the game thread for a set time (actor and component ticks by
-class, Blueprint events by function, replication, garbage collection, other plugins' callbacks by plugin) and writes a summary, a CSV and a
+class, Blueprint events by function, replication by stage, garbage collection, other plugins' callbacks by plugin) and writes a summary, a CSV and a
 trace of the slowest frames that opens in Perfetto: a stand-in for Unreal Insights on a server build
 that has its tracing compiled out.
 
@@ -54,7 +54,7 @@ The logic (`src/PerfLogic.h`), the tests and the configs are the same in both fo
 - **`gc.TimeBetweenPurgingPendingKillObjects`** is a console variable on ASA (Unreal Engine 5). ASE's engine
   keeps it as an engine setting instead; the ASE build reads and writes that setting under the same name,
   so one config works for both.
-- **`Structures.MinNetUpdateFrequency`** exists only on ASA; ASE ignores it.
+- **`Structures.MinNetUpdateFrequency`** and **`Replication.GridUpdate_Frames`** exist only on ASA; ASE ignores them.
 
 Build and install steps are in each folder's README.
 

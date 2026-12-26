@@ -68,13 +68,6 @@
   "ConsoleVariables": {
     // ---- Optional, off: remove the leading // to try one (on the test server first) ----
     //
-    // Adaptive replication: actors whose state isn't changing are checked for updates less often,
-    // down to their MinNetUpdateFrequency, and speed back up when they change. Cuts server CPU spent
-    // on replication with many actors. It is also what makes Structures.MinNetUpdateFrequency
-    // (below) do anything. Check the current value first with
-    // ServerPerformance.CVar net.UseAdaptiveNetUpdateFrequency
-    // "net.UseAdaptiveNetUpdateFrequency": 1,
-    //
     // Low-memory GC: when free physical memory drops to this many MB, the engine collects every
     // gc.LowMemory.TimeBetweenPurgingPendingKillObjects seconds instead of the normal interval
     // (engine default 30). As far as can be told from engine source, "free" is the machine's free
@@ -143,9 +136,9 @@
     // Updates per second for structures above this (0.2 = one every 5 seconds).
     "NetUpdateFrequency": 0.2,
 
-    // Lowest rate the engine's adaptive replication may drop a structure to. Only has an effect
-    // while net.UseAdaptiveNetUpdateFrequency is 1 (see ConsoleVariables). ASA only; ASE's engine
-    // has no such setting and ignores it. Kept at or below NetUpdateFrequency.
+    // Lowest rate the engine's adaptive replication may drop a structure to. No effect on ARK's own
+    // servers: they replicate through a replication graph, which doesn't read it. ASA only; ASE's
+    // engine has no such setting and ignores it. Kept at or below NetUpdateFrequency.
     "MinNetUpdateFrequency": 0.1,
 
     // Seconds between passes, so newly placed structures are picked up too. 10 to 86400.
@@ -162,6 +155,17 @@
       "Teleporter",
       "Transmitter"
     ]
+  },
+
+  // How often the server refreshes the grid it uses to work out which creatures are near which
+  // player. The engine goes through every creature in it every frame, near a player or not, which can
+  // be most of the cost of replication on a map with tens of thousands of them.
+  "Replication": {
+    // Refresh it every this many frames. 1 = every frame, the engine's own behaviour. With 3, a
+    // creature that spawns or comes into range can show up 2 frames later (under 0.1 s at 30 fps);
+    // creatures already in view update as before. The saving is an average: the frame that does the
+    // refresh costs the same as now. Test it on one server first. 1 to 10. ASA only.
+    "GridUpdate_Frames": 1
   },
 
   // Periodic stats, written to ServerPerformance_stats.log in this plugin's folder (one line each).
@@ -223,6 +227,12 @@
     // true: also time the every-frame and one-second callbacks of the other plugins, so the summary
     // shows what each plugin costs by name. Work a plugin does inside its own hooks isn't included.
     "TimePluginCallbacks": true,
+
+    // true: also time each stage of replication (sending actor updates to the players), count the
+    // actors each stage handles and name the classes behind them. It times every actor sent, so
+    // false lowers the overhead with many players on. Turning it on needs the plugin reloaded, not
+    // only its config.
+    "TimeReplicationStages": true,
 
     // How many of the slowest frames go into the trace file with every timed call in them, and the
     // shortest call written there (shorter ones still count in the summary and the CSV).
