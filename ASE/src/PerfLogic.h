@@ -214,6 +214,7 @@ namespace Perf
 		bool auto_gc = false;
 		int auto_gc_minutes = 15;
 		bool full_purge = false;
+		double spread_destroy_ms = 0.0;       // destroy unused objects over later frames, this long in each; 0 = all at once
 
 		// Memory release: a requested collection, which (unlike the engine's scheduled ones on ARK)
 		// lets the server hand memory back to Windows
@@ -235,6 +236,7 @@ namespace Perf
 
 		// Replication graph
 		int grid_update_frames = 1;   // update the positions in the grid every this many frames; 1 = the engine's own
+		int grid_max_postpone = 2;    // frames a due update may wait for one that isn't running long; 0 = never waits
 
 		// Stats
 		int stats_seconds = 300;   // 0 = no periodic stats lines
@@ -252,6 +254,7 @@ namespace Perf
 		bool profiler_events = true;          // also time UObject::ProcessEvent (Blueprint events, RPCs)
 		bool profiler_plugins = true;         // also time other plugins' tick and timer callbacks
 		bool profiler_replication = true;     // also time the stages of replication and count its actors
+		bool profiler_engine = true;          // also time the stages of the engine's frame
 		int profiler_worst_frames = 10;       // slowest frames written to the trace with every call
 		int profiler_trace_min_us = 50;       // calls shorter than this are left out of the trace
 		int profiler_summary_top = 15;        // rows in the summary
@@ -334,6 +337,53 @@ namespace Perf
 		}
 	}
 
+	// SpreadDestroy_Ms works through the engine's own per-frame limit, so it is set like any other console
+	// variable (checked, set again when something changes it, put back at the end). One already in
+	// ConsoleVariables wins.
+	inline constexpr const char* kPurgeTimeCVar = "gc.IncrementalGCTimePerFrame";
+
+	inline void AddSpreadDestroyCVar(Settings& s)
+	{
+		if (s.spread_destroy_ms <= 0.0)
+			return;
+		for (const CVarSetting& existing : s.cvars)
+			if (Lower(existing.name) == Lower(kPurgeTimeCVar))
+				return;
+		s.cvars.push_back({ kPurgeTimeCVar, FormatNumber(s.spread_destroy_ms / 1000.0) });
+	}
+
+	// The collections seen since SpreadDestroy_Ms was turned on, for Stats.
+	class CollectionLog
+	{
+	public:
+		void Add(double freeze_ms, bool full)
+		{
+			++count_;
+			full_ += full ? 1 : 0;
+			last_ = freeze_ms;
+			longest_ = (std::max)(longest_, freeze_ms);
+		}
+
+		long long Count() const { return count_; }
+
+		std::string Describe(bool destroying_now) const
+		{
+			std::string text = "Garbage collection: destroying is spread over later frames; ";
+			if (count_ == 0)
+				return text + "no collection yet";
+			char numbers[160];
+			std::snprintf(numbers, sizeof(numbers), "%lld collection(s), %lld of them full, last freeze %.0f ms, longest %.0f ms",
+				count_, full_, last_, longest_);
+			return text + numbers + (destroying_now ? "; destroying now" : "");
+		}
+
+	private:
+		long long count_ = 0;
+		long long full_ = 0;
+		double last_ = 0.0;
+		double longest_ = 0.0;
+	};
+
 	inline Settings ParseSettings(const nlohmann::json& root)
 	{
 		using namespace Detail;
@@ -348,6 +398,7 @@ namespace Perf
 		ReadBool(gc, "AutoGC_Enabled", s.auto_gc, "GarbageCollection.", w);
 		ReadInt(gc, "AutoGC_Interval_Minutes", s.auto_gc_minutes, 1, 1440, "GarbageCollection.", w);
 		ReadBool(gc, "FullPurge", s.full_purge, "GarbageCollection.", w);
+		ReadDouble(gc, "SpreadDestroy_Ms", s.spread_destroy_ms, 0.0, 50.0, "GarbageCollection.", w);
 		ReadInt(gc, "PostBootRelease_Minutes", s.post_boot_release_minutes, 0, 1440, "GarbageCollection.", w);
 		ReadInt(gc, "ReleaseAbovePrivate_MB", s.release_above_private_mb, 0, 1048576, "GarbageCollection.", w);
 		ReadInt(gc, "ReleaseCooldown_Minutes", s.release_cooldown_minutes, 1, 1440, "GarbageCollection.", w);
@@ -432,6 +483,7 @@ namespace Perf
 
 		const nlohmann::json& rep = Section(root, "Replication", w);
 		ReadInt(rep, "GridUpdate_Frames", s.grid_update_frames, 1, 10, "Replication.", w);
+		ReadInt(rep, "GridUpdate_MaxPostpone_Frames", s.grid_max_postpone, 0, 10, "Replication.", w);
 
 		const nlohmann::json& stats = Section(root, "Stats", w);
 		ReadInt(stats, "LogInterval_Seconds", s.stats_seconds, 0, 86400, "Stats.", w);
@@ -449,6 +501,7 @@ namespace Perf
 		ReadBool(prof, "TimeBlueprintEvents", s.profiler_events, "Profiler.", w);
 		ReadBool(prof, "TimePluginCallbacks", s.profiler_plugins, "Profiler.", w);
 		ReadBool(prof, "TimeReplicationStages", s.profiler_replication, "Profiler.", w);
+		ReadBool(prof, "TimeEngineStages", s.profiler_engine, "Profiler.", w);
 		ReadInt(prof, "TraceSlowestFrames", s.profiler_worst_frames, 0, 100, "Profiler.", w);
 		ReadInt(prof, "TraceMinCall_Microseconds", s.profiler_trace_min_us, 0, 1000000, "Profiler.", w);
 		ReadInt(prof, "SummaryRows", s.profiler_summary_top, 1, 200, "Profiler.", w);
@@ -475,39 +528,87 @@ namespace Perf
 	// Work done every Nth frame
 	// ------------------------------------------------------------------------------------------
 
-	// Lets one call in every `interval` through. A call that must run anyway restarts the count, so
-	// there are never more than interval - 1 calls in a row held back.
+	// Lets one call in every `interval` through. A call that must run anyway restarts the count. When
+	// one is due but the moment is bad, it can be postponed, up to max_postpone calls. So there are
+	// never more than interval - 1 + max_postpone calls in a row held back.
 	class EveryNth
 	{
 	public:
 		void SetInterval(int interval)
 		{
 			interval_ = (std::max)(interval, 1);
-			held_ = interval_;   // the next call runs
+			held_ = interval_;   // the next call is due
+			waited_ = 0;
 		}
 
-		bool ShouldRun(bool must_run)
+		void SetMaxPostpone(int calls) { max_postpone_ = (std::max)(calls, 0); }
+
+		bool ShouldRun(bool must_run, bool bad_moment = false)
 		{
 			++calls_;
-			if (!must_run && held_ + 1 < interval_)
+			const bool due = held_ + 1 >= interval_;
+			const bool postpone = due && bad_moment && waited_ < max_postpone_;
+			if (!must_run && (!due || postpone))
 			{
 				++held_;
 				++held_total_;
+				if (postpone)
+				{
+					++waited_;
+					++postponed_total_;
+				}
 				return false;
 			}
 			held_ = 0;
+			waited_ = 0;
 			return true;
 		}
 
 		int Interval() const { return interval_; }
 		std::uint64_t Calls() const { return calls_; }
-		std::uint64_t Held() const { return held_total_; }
+		std::uint64_t Held() const { return held_total_; }             // postponed ones included
+		std::uint64_t Postponed() const { return postponed_total_; }
 
 	private:
 		int interval_ = 1;
 		int held_ = 0;
+		int max_postpone_ = 0;
+		int waited_ = 0;
 		std::uint64_t calls_ = 0;
 		std::uint64_t held_total_ = 0;
+		std::uint64_t postponed_total_ = 0;
+	};
+
+	// Tells whether a frame is running long, from how far into the frame the same point is reached
+	// each time. "Long" is relative to the recent average, so it needs no setting and keeps its meaning
+	// as the server gets busier.
+	class FrameLoad
+	{
+	public:
+		static constexpr double kLongFactor = 1.35;   // times the average, and
+		static constexpr double kLongExtraMs = 5.0;   // at least this much over it
+
+		// `ms`: time since the frame's work started. Negative or not a number = unknown, never long.
+		bool IsLong(double ms)
+		{
+			if (!(ms >= 0.0))
+				return false;
+			if (average_ < 0.0)
+			{
+				average_ = ms;
+				return false;
+			}
+			const bool is_long = ms > average_ * kLongFactor && ms > average_ + kLongExtraMs;
+			// One freeze must not move the average much, or the frames after it would all look short.
+			const double limit = average_ * 2.0 + kLongExtraMs;
+			average_ += ((std::min)(ms, limit) - average_) / 64.0;
+			return is_long;
+		}
+
+		double Average() const { return average_; }
+
+	private:
+		double average_ = -1.0;
 	};
 
 	// ------------------------------------------------------------------------------------------

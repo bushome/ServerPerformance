@@ -46,6 +46,10 @@ namespace Prof
 		RepSend,          // replication graph: going through the sorted actors, per player
 		RepPreUpdate,     // an actor's own preparation for its update, keyed by the actor's class
 		RepActor,         // sending one actor to one player, keyed by the actor's class
+		TickGroup,        // running one of the engine's tick groups, keyed by the group
+		EngineStage,      // another part of the engine's frame, keyed by its name
+		DeferredTick,     // a creature's AI, ticked by the world settings actor, keyed by the creature's class
+		FrameWait,        // waiting for the next frame to be due: not work
 		Count
 	};
 
@@ -70,8 +74,20 @@ namespace Prof
 		case Kind::RepSend: return "RepSend";
 		case Kind::RepPreUpdate: return "RepPreUpdate";
 		case Kind::RepActor: return "RepActor";
+		case Kind::TickGroup: return "TickGroup";
+		case Kind::EngineStage: return "EngineStage";
+		case Kind::DeferredTick: return "DeferredTick";
+		case Kind::FrameWait: return "FrameWait";
 		default: return "?";
 		}
+	}
+
+	// Calls the engine makes one after the other in every frame. The time between two of them that no
+	// timed call accounts for is reported by where it sits (Gap).
+	inline bool IsFrameStage(Kind kind)
+	{
+		return kind == Kind::TickGroup || kind == Kind::EngineStage || kind == Kind::FrameWait
+			|| kind == Kind::Navigation || kind == Kind::Tickables;
 	}
 
 	struct Options
@@ -133,6 +149,17 @@ namespace Prof
 				});
 			return order;
 		}
+	};
+
+	// Time between two frame stages that no timed call accounts for.
+	struct Gap
+	{
+		std::uint32_t after = 0;    // entry of the stage before it
+		std::uint32_t before = 0;   // entry of the stage that follows
+		std::uint64_t count = 0;
+		Ticks total = 0;
+		Ticks longest = 0;
+		std::uint64_t longest_frame = 0;
 	};
 
 	struct TraceEvent
@@ -235,6 +262,8 @@ namespace Prof
 				++overflow_calls_;
 				return;
 			}
+			if (depth_ == 0 && IsFrameStage(entries_[entry].kind))
+				CloseGap(entry, now);
 			stack_[depth_++] = Frame{ entry, now, 0 };
 		}
 
@@ -261,8 +290,21 @@ namespace Prof
 				stack_[depth_ - 1].child += inclusive;
 			else
 			{
-				current_.covered += inclusive;
-				covered_total_ += inclusive;
+				const Kind kind = entries_[frame.entry].kind;
+				if (kind != Kind::FrameWait)
+				{
+					current_.covered += inclusive;
+					covered_total_ += inclusive;
+				}
+				if (IsFrameStage(kind))
+				{
+					have_stage_ = true;
+					stage_ = frame.entry;
+					stage_end_ = now;
+					timed_since_stage_ = 0;
+				}
+				else
+					timed_since_stage_ += inclusive;
 			}
 
 			if (have_frame_ && inclusive >= options_.min_trace_event_ticks)
@@ -281,6 +323,28 @@ namespace Prof
 			overhead_ += ticks;
 			if (depth_ > 0)
 				stack_[depth_ - 1].child += ticks;
+			else
+				timed_since_stage_ += ticks;
+		}
+
+		// CPU cycles the game thread used while it waited for the next frame.
+		void AddWaitCycles(Ticks cycles) { wait_cycles_ += cycles; }
+		Ticks WaitCycles() const { return wait_cycles_; }
+
+		// The untimed time between frame stages, largest total first.
+		std::vector<Gap> Gaps() const
+		{
+			std::vector<Gap> order;
+			order.reserve(gaps_.size());
+			for (const auto& item : gaps_)
+				order.push_back(item.second);
+			std::sort(order.begin(), order.end(), [](const Gap& a, const Gap& b)
+				{
+					if (a.total != b.total)
+						return a.total > b.total;
+					return a.after != b.after ? a.after < b.after : a.before < b.before;
+				});
+			return order;
 		}
 
 		ReplicationCounts& Replication() { return replication_; }
@@ -328,6 +392,27 @@ namespace Prof
 
 		Ticks Since(Ticks now) const { return now > capture_start_ ? now - capture_start_ : 0; }
 
+		// A frame stage starts: whatever passed since the last one ended, minus the timed calls in
+		// between, was spent outside the timed calls.
+		void CloseGap(std::uint32_t entry, Ticks now)
+		{
+			if (!have_stage_)
+				return;
+			const Ticks passed = now > stage_end_ ? now - stage_end_ : 0;
+			const Ticks untimed = passed > timed_since_stage_ ? passed - timed_since_stage_ : 0;
+			Gap& gap = gaps_[(static_cast<std::uint64_t>(stage_) << 32) | entry];
+			gap.after = stage_;
+			gap.before = entry;
+			++gap.count;
+			gap.total += untimed;
+			if (untimed > gap.longest)
+			{
+				gap.longest = untimed;
+				gap.longest_frame = current_.number;
+			}
+			have_stage_ = false;
+		}
+
 		void FinishFrame()
 		{
 			++frames_finished_;
@@ -373,6 +458,13 @@ namespace Prof
 		Ticks covered_finished_ = 0;
 		Ticks cycles_finished_ = 0;
 		Ticks overhead_ = 0;
+
+		bool have_stage_ = false;            // a frame stage ended and the next hasn't started
+		std::uint32_t stage_ = 0;
+		Ticks stage_end_ = 0;
+		Ticks timed_since_stage_ = 0;
+		std::unordered_map<std::uint64_t, Gap> gaps_;
+		Ticks wait_cycles_ = 0;
 	};
 
 	// ------------------------------------------------------------------------------------------
@@ -607,6 +699,54 @@ namespace Prof
 		return out;
 	}
 
+	// The engine's frame, stage by stage, and the untimed time between the stages. Empty if the stages
+	// weren't timed.
+	inline std::string FormatStages(const Recorder& recorder, const Report& report, int top)
+	{
+		const std::uint64_t frames = recorder.FramesFinished();
+		if (frames == 0 || TotalOfKind(recorder, Kind::TickGroup).calls + TotalOfKind(recorder, Kind::EngineStage).calls == 0)
+			return {};
+		const double tpm = report.ticks_per_ms;
+		const double per = 1.0 / static_cast<double>(frames);
+		const auto& entries = recorder.Entries();
+
+		std::string out;
+		const Stat wait = TotalOfKind(recorder, Kind::FrameWait);
+		if (wait.calls > 0)
+			out += "Waiting for the next frame: " + Fixed(Ms(wait.inclusive, tpm) * per, 2) + " ms per frame, "
+				+ Fixed(Ms(recorder.WaitCycles(), CyclesPerMs(report)) * per, 2) + " ms of it on the CPU\n";
+
+		std::vector<std::uint32_t> stages;
+		for (std::uint32_t i = 0; i < entries.size(); ++i)
+			if (IsFrameStage(entries[i].kind) && entries[i].kind != Kind::FrameWait && entries[i].stat.calls > 0)
+				stages.push_back(i);
+		std::stable_sort(stages.begin(), stages.end(), [&](std::uint32_t a, std::uint32_t b)
+			{
+				return entries[a].stat.inclusive > entries[b].stat.inclusive;
+			});
+		out += "Engine stages (ms per frame, of which outside the timed calls in it, longest ms):\n";
+		for (std::uint32_t i : stages)
+			out += "  " + Fixed(Ms(entries[i].stat.inclusive, tpm) * per, 3) + "  " + Fixed(Ms(entries[i].stat.exclusive, tpm) * per, 3)
+				+ "  " + Fixed(Ms(entries[i].stat.longest, tpm), 2) + "  " + entries[i].name + "\n";
+
+		const std::vector<Gap> gaps = recorder.Gaps();
+		Ticks total = 0;
+		for (const Gap& gap : gaps)
+			total += gap.total;
+		out += "Between the stages, outside any timed call: " + Fixed(Ms(total, tpm) * per, 3) + " ms per frame (ms per frame, longest ms, where):\n";
+		// By total, plus the ones that are small on average but had a long one.
+		int shown = 0;
+		for (const Gap& gap : gaps)
+		{
+			if (shown >= top && Ms(gap.longest, tpm) < 5.0)
+				continue;
+			++shown;
+			out += "  " + Fixed(Ms(gap.total, tpm) * per, 3) + "  " + Fixed(Ms(gap.longest, tpm), 2) + "  after " + entries[gap.after].name
+				+ ", before " + entries[gap.before].name + " (longest in frame " + std::to_string(gap.longest_frame) + ")\n";
+		}
+		return out;
+	}
+
 	// The text for the command reply and the logs.
 	inline std::string FormatSummary(const Recorder& recorder, const Report& report, int top)
 	{
@@ -630,7 +770,9 @@ namespace Prof
 			if (recorder.CyclesInFinishedFrames() > 0)
 			{
 				const double cpu = Ms(recorder.CyclesInFinishedFrames(), CyclesPerMs(report)) * per;
-				out += " of " + Fixed(cpu, 2) + " ms CPU per frame (" + Fixed(cpu > 0 ? 100.0 * covered / cpu : 0.0, 0)
+				const double waiting = Ms(recorder.WaitCycles(), CyclesPerMs(report)) * per;
+				// Timed work is wall time, so waits for other threads inside it can take it past the CPU time.
+				out += " of " + Fixed(cpu, 2) + " ms CPU per frame (" + Fixed(cpu > 0 ? (std::min)(100.0, 100.0 * (covered + waiting) / cpu) : 0.0, 0)
 					+ "% accounted for; the rest is engine work outside the timed calls)";
 			}
 		}
@@ -656,6 +798,7 @@ namespace Prof
 			out += "  " + Fixed(Ms(e.stat.exclusive, tpm) * per, 3) + "  " + Fixed(static_cast<double>(e.stat.calls) * per, 1)
 				+ "  " + Fixed(Ms(e.stat.longest, tpm), 2) + "  " + KindName(e.kind) + " " + e.name + "\n";
 		}
+		out += FormatStages(recorder, report, (std::min)(top, 10));
 		out += FormatReplication(recorder, report, (std::min)(top, 10));
 		const std::vector<PluginTotal> plugins = PluginTotals(recorder);
 		if (!plugins.empty())

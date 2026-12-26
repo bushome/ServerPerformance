@@ -17,6 +17,7 @@
     <ClInclude Include="src\PluginGuards.h" />
     <ClInclude Include="src\ProfileLogic.h" />
     <ClInclude Include="src\Profiler.h" />
+    <ClInclude Include="src\SpreadPurge.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="README.md" />

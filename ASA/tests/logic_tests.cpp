@@ -52,7 +52,7 @@ static bool HasWarning(const Settings& s, const std::string& part)
 static void TestDefaults()
 {
 	const Settings s = Parse("{}");
-	CHECK(!s.auto_gc && s.auto_gc_minutes == 15 && !s.full_purge);
+	CHECK(!s.auto_gc && s.auto_gc_minutes == 15 && !s.full_purge && s.spread_destroy_ms == 0.0);
 	CHECK(s.post_boot_release_minutes == 0 && s.release_above_private_mb == 0);
 	CHECK(s.release_cooldown_minutes == 60 && !s.release_trim);
 	CHECK(Near(s.hitch_threshold, 25.0));
@@ -346,7 +346,8 @@ static void TestProfilerSettings()
 {
 	const Settings d = Parse("{}");
 	CHECK(d.profiler && d.profiler_default_seconds == 60 && d.profiler_max_seconds == 600);
-	CHECK(d.profiler_plugins && d.profiler_replication);
+	CHECK(d.profiler_plugins && d.profiler_replication && d.profiler_engine);
+	CHECK(!Parse(R"({ "Profiler": { "TimeEngineStages": false } })").profiler_engine);
 	CHECK(!Parse(R"({ "Profiler": { "TimeReplicationStages": false } })").profiler_replication);
 	CHECK(d.profiler_events && d.profiler_worst_frames == 10 && d.profiler_trace_min_us == 50 && d.profiler_summary_top == 15);
 
@@ -392,6 +393,117 @@ static void TestGridUpdate()
 	CHECK(pattern(gate, 4) == "R.R.");
 	gate.SetInterval(0);
 	CHECK(gate.Interval() == 1 && pattern(gate, 3) == "RRR");
+
+	CHECK(Parse("{}").grid_max_postpone == 2);
+	CHECK(Parse(R"({ "Replication": { "GridUpdate_MaxPostpone_Frames": 0 } })").grid_max_postpone == 0);
+	CHECK(HasWarning(Parse(R"({ "Replication": { "GridUpdate_MaxPostpone_Frames": 11 } })"), "GridUpdate_MaxPostpone_Frames"));
+
+	// L = a frame running long, s = a normal one, M = must run.
+	auto play = [](EveryNth& g, const std::string& frames)
+	{
+		std::string out;
+		for (char f : frames)
+			out += g.ShouldRun(f == 'M', f != 's') ? 'R' : '.';
+		return out;
+	};
+	EveryNth wait;
+	wait.SetInterval(3);
+	CHECK(play(wait, "sssLs") == "R..R." && wait.Postponed() == 0);   // may not wait by default
+	wait = EveryNth{};
+	wait.SetInterval(3);
+	wait.SetMaxPostpone(2);
+	CHECK(play(wait, "sLLs") == "R..R");         // long frames that aren't due change nothing
+	CHECK(wait.Postponed() == 0);
+	CHECK(play(wait, "ssLssss") == "...R..R");   // due on a long one: runs on the next, then counts from there
+	CHECK(wait.Postponed() == 1);
+	CHECK(play(wait, "LLLLLLLLLL") == "....R....R");   // all long: still runs, every 3 + 2
+	CHECK(play(wait, "ssLMss") == "...R..");     // must run beats waiting
+	CHECK(play(wait, "LLLs") == "..R." );        // and the wait starts afresh: two more allowed
+	CHECK(wait.Calls() == wait.Held() + 8);
+
+	FrameLoad load;
+	CHECK(!load.IsLong(-1.0) && load.Average() < 0.0);
+	CHECK(!load.IsLong(std::nan("")) && load.Average() < 0.0);
+	CHECK(!load.IsLong(20.0) && load.Average() == 20.0);
+	CHECK(!load.IsLong(26.0));    // under 1.35 times
+	CHECK(load.IsLong(40.0));
+	for (int i = 0; i < 30 * 20; ++i)   // one long frame a second stays long
+		CHECK(load.IsLong(i % 30 == 0 ? 40.0 : 20.0) == (i % 30 == 0));
+	CHECK(load.Average() > 20.0 && load.Average() < 22.0);
+	CHECK(load.IsLong(600.0) && load.Average() < 22.5);   // a freeze barely moves it
+	for (int i = 0; i < 400; ++i)
+		(void)load.IsLong(40.0);
+	CHECK(!load.IsLong(41.0));    // always this busy: normal now
+	FrameLoad idle;
+	(void)idle.IsLong(2.0);
+	CHECK(!idle.IsLong(6.0) && idle.IsLong(8.0));   // a nearly idle server: 5 ms over at least
+}
+
+static void TestEngineStages()
+{
+	using namespace Prof;
+	int prephysics = 0, network = 0, function = 0, timer = 0;
+	Report report;
+	report.seconds = 1.0;
+	report.ticks_per_ms = 10.0;
+	bool created = false;
+	Recorder r(Options{}, 0);
+	const auto wait = r.Index(Kind::FrameWait, nullptr, created);
+	const auto group = r.Index(Kind::TickGroup, &prephysics, created);
+	const auto net = r.Index(Kind::EngineStage, &network, created);
+	const auto actor = r.Index(Kind::ActorTick, &function, created);
+	const auto event = r.Index(Kind::Event, &timer, created);
+	r.SetName(group, "tick group: before physics");
+	r.SetName(net, "network: send");
+	CHECK(FormatStages(r, report, 5).empty());
+
+	// Two frames of 400. Waiting [0,100], 10 untimed, tick group [110,210] with an actor [120,180] in
+	// it, then a timer event [230,260] with 20 untimed before and 40 (first frame) or 90 after it,
+	// then sending until 370.
+	for (int f = 0; f < 2; ++f)
+	{
+		const Ticks t = static_cast<Ticks>(f) * 400;
+		const Ticks send = t + (f == 0 ? 300 : 350);
+		r.BeginFrame(static_cast<std::uint64_t>(f) + 7, t, 1000 + t);
+		r.Push(wait, t); r.Pop(t + 100);
+		r.AddWaitCycles(5);
+		r.Push(group, t + 110); r.Push(actor, t + 120); r.Pop(t + 180); r.Pop(t + 210);
+		r.Push(event, t + 230); r.Pop(t + 260);
+		r.Push(net, send); r.Pop(t + 370);
+	}
+	r.BeginFrame(9, 800, 1800);
+
+	// Waiting isn't work: 100 + 30 + 70 and 100 + 30 + 20.
+	CHECK(r.CoveredInFinishedFrames() == 350);
+	const std::vector<Gap> gaps = r.Gaps();
+	CHECK(gaps.size() == 3);
+	CHECK(gaps[0].after == group && gaps[0].before == net && gaps[0].count == 2);
+	CHECK(gaps[0].total == 170 && gaps[0].longest == 110 && gaps[0].longest_frame == 8);   // the event is not in it
+	CHECK(gaps[1].after == net && gaps[1].before == wait && gaps[1].total == 30 && gaps[1].count == 1);
+	CHECK(gaps[2].after == wait && gaps[2].before == group && gaps[2].total == 20);
+
+	const std::string text = FormatStages(r, report, 5);
+	CHECK(text.find("Waiting for the next frame: 10.00 ms per frame, 0.50 ms of it") != std::string::npos);
+	CHECK(text.find("  10.000  4.000  10.00  tick group: before physics") != std::string::npos);
+	CHECK(text.find("  4.500  4.500  7.00  network: send") != std::string::npos);
+	CHECK(text.find("outside any timed call: 11.000 ms per frame") != std::string::npos);
+	CHECK(text.find("  8.500  11.00  after tick group: before physics, before network: send (longest in frame 8)") != std::string::npos);
+	// Only the largest one, and any with a long single one.
+	const std::string one = FormatStages(r, report, 0);
+	CHECK(one.find("after tick group") != std::string::npos && one.find("after network") == std::string::npos);
+	// 17.5 ms timed and 0.5 ms spent waiting, of 40 ms.
+	CHECK(FormatSummary(r, report, 5).find("timed work 17.50 ms per frame of 40.00 ms CPU per frame (45% accounted") != std::string::npos);
+	CHECK(FormatSummary(r, report, 5).find("Engine stages (") != std::string::npos);
+
+	// Naming time and nested stages stay out of the gaps.
+	Recorder n(Options{}, 0);
+	const auto outer = n.Index(Kind::EngineStage, &network, created);
+	const auto inner = n.Index(Kind::EngineStage, &timer, created);
+	n.BeginFrame(1, 0, 0);
+	n.Push(outer, 0); n.Push(inner, 5); n.Pop(8); n.Pop(10);
+	n.AddOverhead(15);
+	n.Push(outer, 30); n.Pop(40);
+	CHECK(n.Gaps().size() == 1 && n.Gaps()[0].total == 5 && n.Gaps()[0].after == outer);
 }
 
 static void TestReplicationReport()
@@ -634,9 +746,44 @@ static void TestPluginTotals()
 	CHECK(FormatCsv(r, report).find("\nPluginTimer,Big: Timer,1,") != std::string::npos);
 }
 
+static void TestSpreadDestroy()
+{
+	Settings s = Parse(R"({ "GarbageCollection": { "SpreadDestroy_Ms": 5 }, "ConsoleVariables": { "t.MaxFPS": 30 } })");
+	CHECK(Near(s.spread_destroy_ms, 5.0) && s.warnings.empty() && s.cvars.size() == 1);
+	AddSpreadDestroyCVar(s);
+	CHECK(s.cvars.size() == 2 && s.cvars[1].name == kPurgeTimeCVar && ValuesMatch("0.005", s.cvars[1].value));
+	CHECK(IsValidCVarName(s.cvars[1].name) && IsValidCVarValue(s.cvars[1].value));
+	AddSpreadDestroyCVar(s);   // never listed twice
+	CHECK(s.cvars.size() == 2);
+
+	Settings own = Parse(R"({ "GarbageCollection": { "SpreadDestroy_Ms": 2.5 }, "ConsoleVariables": { "GC.incrementalgctimeperframe": 0.01 } })");
+	AddSpreadDestroyCVar(own);
+	CHECK(own.cvars.size() == 1 && own.cvars[0].value == "0.01");
+
+	Settings off = Parse("{}");
+	AddSpreadDestroyCVar(off);
+	CHECK(off.cvars.empty());
+	CHECK(!Parse(R"({ "GarbageCollection": { "SpreadDestroy_Ms": 500 } })").warnings.empty());
+
+	Settings smallest = Parse(R"({ "GarbageCollection": { "SpreadDestroy_Ms": 0.5 } })");
+	AddSpreadDestroyCVar(smallest);
+	CHECK(smallest.cvars.size() == 1 && ValuesMatch("0.0005", smallest.cvars[0].value) && IsValidCVarValue(smallest.cvars[0].value));
+
+	CollectionLog log;
+	CHECK(log.Describe(false).find("no collection yet") != std::string::npos);
+	log.Add(400.0, false);
+	log.Add(610.4, true);
+	log.Add(380.0, false);
+	CHECK(log.Count() == 3);
+	CHECK(log.Describe(false).find("3 collection(s), 1 of them full, last freeze 380 ms, longest 610 ms") != std::string::npos);
+	CHECK(log.Describe(false).find("destroying now") == std::string::npos);
+	CHECK(log.Describe(true).find("destroying now") != std::string::npos);
+}
+
 static void CheckShipped(const Settings& s)
 {
 	CHECK(s.warnings.empty());
+	CHECK(s.spread_destroy_ms == 0.0);
 	CHECK(!s.auto_gc && s.auto_gc_minutes == 15 && !s.full_purge);
 	CHECK(s.post_boot_release_minutes == 0 && s.release_above_private_mb == 0);
 	CHECK(s.release_cooldown_minutes == 60 && !s.release_trim);
@@ -673,7 +820,7 @@ static void CheckShipped(const Settings& s)
 	CHECK(Near(s.hitch_threshold, 25.0));
 	CHECK(s.stats_log_max_mb == 5 && s.stats_log_files == 3);
 	CHECK(s.profiler && s.profiler_default_seconds == 60 && s.profiler_max_seconds == 600);
-	CHECK(s.profiler_plugins && s.profiler_replication);
+	CHECK(s.profiler_plugins && s.profiler_replication && s.profiler_engine);
 	CHECK(s.grid_update_frames == 1);
 	CHECK(s.profiler_events && s.profiler_worst_frames == 10 && s.profiler_trace_min_us == 50 && s.profiler_summary_top == 15);
 }
@@ -699,6 +846,7 @@ static void TestStructureRules()
 int main(int argc, char** argv)
 {
 	TestDefaults();
+	TestSpreadDestroy();
 	TestParsing();
 	TestWarnings();
 	TestCVarNames();
@@ -714,6 +862,7 @@ int main(int argc, char** argv)
 	TestRecorder();
 	TestPluginTotals();
 	TestGridUpdate();
+	TestEngineStages();
 	TestReplicationReport();
 	TestStructureRules();
 

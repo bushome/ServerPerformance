@@ -4,8 +4,8 @@
 //
 // While a capture runs, a handful of engine functions are hooked and every call to them on the game
 // thread is timed: actor and component ticks (grouped by class), UObject::ProcessEvent (Blueprint
-// events and RPCs, grouped by function), replication and its stages, garbage collection and purging,
-// the navigation system and tickable objects. Other plugins' tick and timer callbacks are timed too, by replacing
+// events and RPCs, grouped by function), replication and its stages, the stages of the engine's own
+// frame, garbage collection and purging, the navigation system and tickable objects. Other plugins' tick and timer callbacks are timed too, by replacing
 // them with timed wrappers for the length of the capture (PluginCallbacks.h). The counting itself is
 // in ProfileLogic.h.
 //
@@ -13,11 +13,13 @@
 // remove them when it finishes or is destroyed. Between captures this file costs nothing.
 //
 // None of the hooked functions is on the call stack of AsaApi's one-second timer, which is where
-// captures end and where hot reload unloads plugins. ProcessEvent is on the stack of an admin
-// command typed in the game's console, so a capture stopped from there returns through a detour
-// that is no longer hooked; the detours handle that (see Scope). What they cannot survive is the
-// plugin being unloaded from inside one of them, so don't unload it with an in-game console command
-// while a capture is running (RCON, the API's file-drop reload and a finished capture are fine).
+// captures end and where hot reload unloads plugins. That rules out UWorld::Tick, FTimerManager::Tick
+// and everything above them. Some are on the stack of an admin command: ProcessEvent and the network
+// stage for one typed in the game's console, the game mode's tick for one sent over RCON. A capture
+// stopped from there returns through a detour that is no longer hooked; the detours handle that (see
+// Scope). What they cannot survive is the plugin being unloaded from inside one of them, so don't
+// unload it with a command while a capture is running (the API's file-drop reload and a finished
+// capture are fine).
 
 #include "API/ARK/Ark.h"
 
@@ -29,6 +31,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -52,12 +55,13 @@ namespace Profiler
 	inline constexpr const char* kProcessEvent = "UObject.ProcessEvent(UFunction*,void*)";
 	inline constexpr const char* kReplicate = "UNetDriver.ServerReplicateActors(float)";
 	inline constexpr const char* kCollect = "Global.CollectGarbage(EObjectFlags,bool)";
+	inline constexpr const char* kTryCollect = "Global.TryCollectGarbage(EObjectFlags,bool)";
 	inline constexpr const char* kPurge = "Global.IncrementalPurgeGarbage(bool,double)";
 	inline constexpr const char* kNavigation = "UNavigationSystemV1.Tick(float)";
 	inline constexpr const char* kTickables = "FTickableGameObject.TickObjects(UWorld*,ELevelTick,bool,float)";
 
 	inline constexpr const char* kFunctions[] = {
-		kActorTick, kComponentTick, kProcessEvent, kReplicate, kCollect, kPurge, kNavigation, kTickables,
+		kActorTick, kComponentTick, kProcessEvent, kReplicate, kCollect, kTryCollect, kPurge, kNavigation, kTickables,
 		"UObjectBaseUtility.GetPathName(UObject*,FString&)",
 	};
 	inline constexpr const char* kData[] = {
@@ -94,9 +98,42 @@ namespace Profiler
 	inline constexpr const char* kChannelActorField = "UActorChannel.Actor";
 	inline constexpr const char* kReplicationFields[] = { kDriverField, kSortedField, kSortedItemsField, kGridActorsField, kGridNextField, kChannelActorField };
 
-	inline bool g_replication_checked = false;   // the names above were checked when the plugin loaded
+	// The stages of the engine's frame, only needed with Profiler.TimeEngineStages.
+	inline constexpr const char* kStageGather = "FTickTaskManager.StartFrame(UWorld*,float,ELevelTick,TArray<ULevel*,TSizedDefaultAllocator<32>>&)";
+	inline constexpr const char* kStageTickEnd = "FTickTaskManager.EndFrame()";
+	inline constexpr const char* kStagePhysicsStart = "FStartPhysicsTickFunction.ExecuteTick(float,ELevelTick,ENamedThreads::Type,TRefCountPtr<FBaseGraphTask>&)";
+	inline constexpr const char* kStagePhysicsEnd = "FEndPhysicsTickFunction.ExecuteTick(float,ELevelTick,ENamedThreads::Type,TRefCountPtr<FBaseGraphTask>&)";
+	inline constexpr const char* kStageComponents = "UWorld.SendAllEndOfFrameUpdatesInternal(UWorld::EEndOfFrameUpdateLocation)";
+	inline constexpr const char* kStageStreamingState = "UWorld.InternalUpdateStreamingState()";
+	inline constexpr const char* kStageStreaming = "UWorld.UpdateLevelStreaming(TOptional<UE::FTimeout>&)";
+	inline constexpr const char* kStageTracesStart = "UWorld.ResetAsyncTrace()";
+	inline constexpr const char* kStageTracesEnd = "UWorld.FinishAsyncTrace()";
+	inline constexpr const char* kStageReceive = "UIpNetDriver.TickDispatch(float)";
+	inline constexpr const char* kStageSend = "UNetDriver.TickFlush(float)";
+	inline constexpr const char* kStageConnection = "UIpConnection.Tick(float)";
+	inline constexpr const char* kStageGarbageCheck = "UEngine.ConditionalCollectGarbage()";
+	inline constexpr const char* kStageAsyncLoading = "Global.StaticTick(float,bool,float)";
+	inline constexpr const char* kStageStructureTrees = "APrimalStructure.ProcessTreeQueue()";
+	inline constexpr const char* kStageStructureKills = "APrimalStructure.ProcessBulkCleanUpTreeKills()";
+	inline constexpr const char* kStageCoreTicker = "FTSTicker.Tick(float)";
+	inline constexpr const char* kTickGroup = "FTickTaskManager.RunTickGroup(ETickingGroup,bool)";
+	inline constexpr const char* kFrameWait = "UEngine.UpdateTimeAndHandleMaxTickRate()";
+	inline constexpr const char* kDeferredTicks = "APrimalWorldSettings.HandleDeferredTickActors(float)";
+	inline constexpr const char* kDinoAITick = "APrimalDinoAIController.Tick(float)";
+	inline constexpr const char* kPawnField = "AController.Pawn";
 
-	inline void RequireSymbols(bool replication_stages)
+	inline constexpr const char* kEngineFunctions[] = {
+		kStageGather, kStageTickEnd, kStagePhysicsStart, kStagePhysicsEnd, kStageComponents,
+		kStageStreamingState, kStageStreaming, kStageTracesStart, kStageTracesEnd, kStageReceive,
+		kStageSend, kStageConnection, kStageGarbageCheck, kStageAsyncLoading, kStageStructureTrees,
+		kStageStructureKills, kStageCoreTicker, kTickGroup, kFrameWait, kDeferredTicks, kDinoAITick
+	};
+
+	// The names above were checked when the plugin loaded.
+	inline bool g_replication_checked = false;
+	inline bool g_engine_checked = false;
+
+	inline void RequireSymbols(bool replication_stages, bool engine_stages)
 	{
 		for (const char* name : kFunctions)
 			(void)GetAddress(std::string(name));
@@ -104,13 +141,21 @@ namespace Profiler
 			(void)GetDataAddress(std::string(name));
 		for (const char* name : kFields)
 			(void)GetAddress(static_cast<const void*>(nullptr), std::string(name));
-		if (!replication_stages)
-			return;
-		for (const char* name : kReplicationFunctions)
-			(void)GetAddress(std::string(name));
-		for (const char* name : kReplicationFields)
-			(void)GetAddress(static_cast<const void*>(nullptr), std::string(name));
-		g_replication_checked = true;
+		if (replication_stages)
+		{
+			for (const char* name : kReplicationFunctions)
+				(void)GetAddress(std::string(name));
+			for (const char* name : kReplicationFields)
+				(void)GetAddress(static_cast<const void*>(nullptr), std::string(name));
+			g_replication_checked = true;
+		}
+		if (engine_stages)
+		{
+			for (const char* name : kEngineFunctions)
+				(void)GetAddress(std::string(name));
+			(void)GetAddress(static_cast<const void*>(nullptr), std::string(kPawnField));
+			g_engine_checked = true;
+		}
 	}
 
 	namespace Detail
@@ -128,6 +173,8 @@ namespace Profiler
 		inline DWORD64 g_sorted_items = 0;
 		inline DWORD64 g_grid_actors = 0;
 		inline DWORD64 g_channel_actor = 0;
+		inline DWORD64 g_controller_pawn = 0;    // set only when engine stages are timed
+		inline bool g_deferred_ticks = false;    // the world settings actor is ticking creature AI
 
 		inline Prof::Ticks Now() { return __rdtsc(); }
 
@@ -178,7 +225,30 @@ namespace Profiler
 		class Scope
 		{
 		public:
+			// Keyed by a class or function (or anything else), named after `name_source`.
 			Scope(Prof::Kind kind, const void* key, const UObject* name_source = nullptr) noexcept
+			{
+				Open(kind, key, name_source, nullptr);
+			}
+
+			// Keyed by a string literal, which is also its name.
+			Scope(Prof::Kind kind, const char* label) noexcept
+			{
+				Open(kind, label, nullptr, label);
+			}
+
+			~Scope()
+			{
+				// A capture that stopped while this call was running bumped the generation: skip.
+				if (generation_ != 0 && generation_ == g_generation && g_recorder != nullptr)
+					g_recorder->Pop(Now());
+			}
+
+			Scope(const Scope&) = delete;
+			Scope& operator=(const Scope&) = delete;
+
+		private:
+			void Open(Prof::Kind kind, const void* key, const UObject* name_source, const char* label) noexcept
 			{
 				if (!Recording())
 					return;
@@ -193,9 +263,9 @@ namespace Profiler
 					bool created = false;
 					const std::uint32_t index = recorder.Index(kind, key, created);
 					Prof::Ticks begin = start;
-					if (created && name_source != nullptr)
+					if (created && (name_source != nullptr || label != nullptr))
 					{
-						recorder.SetName(index, PathOf(name_source));
+						recorder.SetName(index, label != nullptr ? std::string(label) : PathOf(name_source));
 						begin = Now();
 						recorder.AddOverhead(begin - start);
 					}
@@ -208,17 +278,6 @@ namespace Profiler
 				}
 			}
 
-			~Scope()
-			{
-				// A capture that stopped while this call was running bumped the generation: skip.
-				if (generation_ != 0 && generation_ == g_generation && g_recorder != nullptr)
-					g_recorder->Pop(Now());
-			}
-
-			Scope(const Scope&) = delete;
-			Scope& operator=(const Scope&) = delete;
-
-		private:
 			std::uint64_t generation_ = 0;
 		};
 
@@ -233,6 +292,7 @@ namespace Profiler
 		DECLARE_HOOK(UObject_ProcessEvent, void, UObject*, UFunction*, void*);
 		DECLARE_HOOK(UNetDriver_ServerReplicateActors, int, void*, float);
 		DECLARE_HOOK(Global_CollectGarbage, void, unsigned int, bool);
+		DECLARE_HOOK(Global_TryCollectGarbage, bool, unsigned int, bool);
 		DECLARE_HOOK(Global_IncrementalPurgeGarbage, void, bool, double);
 		DECLARE_HOOK(UNavigationSystemV1_Tick, void, void*, float);
 		DECLARE_HOOK(FTickableGameObject_TickObjects, void, UWorld*, int, bool, float);
@@ -269,6 +329,13 @@ namespace Profiler
 		{
 			const Scope scope(Prof::Kind::GarbageCollect, nullptr, nullptr);
 			Global_CollectGarbage_original(keep_flags, full_purge);
+		}
+
+		// The engine's own regular collections go through this one, not through CollectGarbage.
+		bool __fastcall Hook_Global_TryCollectGarbage(unsigned int keep_flags, bool full_purge)
+		{
+			const Scope scope(Prof::Kind::GarbageCollect, nullptr, nullptr);
+			return Global_TryCollectGarbage_original(keep_flags, full_purge);
 		}
 
 		void __fastcall Hook_Global_IncrementalPurgeGarbage(bool use_time_limit, double time_limit)
@@ -435,6 +502,184 @@ namespace Profiler
 			return UActorChannel_ReplicateActor_original(channel);
 		}
 
+		// ----------------------------------------------------------------------------------------
+		// Stages of the engine's frame. The world's timers run between the tick groups and the tickable
+		// objects, but FTimerManager::Tick isn't hooked: captures end and plugins are unloaded inside
+		// it (see the top of this file). They show up as the untimed time between those two.
+		// ----------------------------------------------------------------------------------------
+
+		DECLARE_HOOK(FTickTaskManager_StartFrame, void, void*, UWorld*, float, int, void*);
+		DECLARE_HOOK(FTickTaskManager_EndFrame, void, void*);
+		DECLARE_HOOK(FStartPhysicsTickFunction_ExecuteTick, void, void*, float, int, int, void*);
+		DECLARE_HOOK(FEndPhysicsTickFunction_ExecuteTick, void, void*, float, int, int, void*);
+		DECLARE_HOOK(UWorld_SendAllEndOfFrameUpdatesInternal, void, UWorld*, int);
+		DECLARE_HOOK(UWorld_InternalUpdateStreamingState, void, UWorld*);
+		DECLARE_HOOK(UWorld_UpdateLevelStreaming, void, UWorld*, void*);
+		DECLARE_HOOK(UWorld_ResetAsyncTrace, void, UWorld*);
+		DECLARE_HOOK(UWorld_FinishAsyncTrace, void, UWorld*);
+		DECLARE_HOOK(UIpNetDriver_TickDispatch, void, void*, float);
+		DECLARE_HOOK(UNetDriver_TickFlush, void, void*, float);
+		DECLARE_HOOK(UIpConnection_Tick, void, void*, float);
+		DECLARE_HOOK(UEngine_ConditionalCollectGarbage, void, void*);
+		DECLARE_HOOK(Global_StaticTick, void, float, bool, float);
+		DECLARE_HOOK(APrimalStructure_ProcessTreeQueue, void);
+		DECLARE_HOOK(APrimalStructure_ProcessBulkCleanUpTreeKills, void);
+		DECLARE_HOOK(FTSTicker_Tick, void, void*, float);
+		DECLARE_HOOK(FTickTaskManager_RunTickGroup, void, void*, int, bool);
+		DECLARE_HOOK(UEngine_UpdateTimeAndHandleMaxTickRate, void, void*);
+		DECLARE_HOOK(APrimalWorldSettings_HandleDeferredTickActors, void, void*, float);
+		DECLARE_HOOK(APrimalDinoAIController_Tick, void, UObject*, float);
+
+		void __fastcall Hook_FTickTaskManager_StartFrame(void* manager, UWorld* world, float delta, int tick_type, void* levels)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "ticks: gather and schedule");
+			FTickTaskManager_StartFrame_original(manager, world, delta, tick_type, levels);
+		}
+
+		void __fastcall Hook_FTickTaskManager_EndFrame(void* manager)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "ticks: end of the frame");
+			FTickTaskManager_EndFrame_original(manager);
+		}
+
+		void __fastcall Hook_FStartPhysicsTickFunction_ExecuteTick(void* tick, float delta, int tick_type, int thread, void* completion)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "physics: start");
+			FStartPhysicsTickFunction_ExecuteTick_original(tick, delta, tick_type, thread, completion);
+		}
+
+		void __fastcall Hook_FEndPhysicsTickFunction_ExecuteTick(void* tick, float delta, int tick_type, int thread, void* completion)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "physics: end");
+			FEndPhysicsTickFunction_ExecuteTick_original(tick, delta, tick_type, thread, completion);
+		}
+
+		void __fastcall Hook_UWorld_SendAllEndOfFrameUpdatesInternal(UWorld* world, int location)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "end-of-frame component updates");
+			UWorld_SendAllEndOfFrameUpdatesInternal_original(world, location);
+		}
+
+		void __fastcall Hook_UWorld_InternalUpdateStreamingState(UWorld* world)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "level streaming: what should be loaded");
+			UWorld_InternalUpdateStreamingState_original(world);
+		}
+
+		void __fastcall Hook_UWorld_UpdateLevelStreaming(UWorld* world, void* timeout)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "level streaming: load and unload");
+			UWorld_UpdateLevelStreaming_original(world, timeout);
+		}
+
+		void __fastcall Hook_UWorld_ResetAsyncTrace(UWorld* world)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "async traces: collect");
+			UWorld_ResetAsyncTrace_original(world);
+		}
+
+		void __fastcall Hook_UWorld_FinishAsyncTrace(UWorld* world)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "async traces: start");
+			UWorld_FinishAsyncTrace_original(world);
+		}
+
+		void __fastcall Hook_UIpNetDriver_TickDispatch(void* driver, float delta)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "network: receive");
+			UIpNetDriver_TickDispatch_original(driver, delta);
+		}
+
+		void __fastcall Hook_UNetDriver_TickFlush(void* driver, float delta)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "network: replicate and send");
+			UNetDriver_TickFlush_original(driver, delta);
+		}
+
+		void __fastcall Hook_UIpConnection_Tick(void* connection, float delta)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "network: each player's connection");
+			UIpConnection_Tick_original(connection, delta);
+		}
+
+		void __fastcall Hook_UEngine_ConditionalCollectGarbage(void* engine)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "garbage collection: check");
+			UEngine_ConditionalCollectGarbage_original(engine);
+		}
+
+		void __fastcall Hook_Global_StaticTick(float delta, bool full_time, float time_limit)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "async loading");
+			Global_StaticTick_original(delta, full_time, time_limit);
+		}
+
+		void __fastcall Hook_APrimalStructure_ProcessTreeQueue()
+		{
+			const Scope scope(Prof::Kind::EngineStage, "structures: work out what is still supported");
+			APrimalStructure_ProcessTreeQueue_original();
+		}
+
+		void __fastcall Hook_APrimalStructure_ProcessBulkCleanUpTreeKills()
+		{
+			const Scope scope(Prof::Kind::EngineStage, "structures: destroy unsupported ones");
+			APrimalStructure_ProcessBulkCleanUpTreeKills_original();
+		}
+
+		void __fastcall Hook_FTSTicker_Tick(void* ticker, float delta)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "engine modules' own tickers");
+			FTSTicker_Tick_original(ticker, delta);
+		}
+
+		// ETickingGroup, in order.
+		inline constexpr const char* kTickGroupNames[] = {
+			"tick group: before physics", "tick group: start physics", "tick group: during physics", "tick group: end physics",
+			"tick group: after physics", "tick group: after everything else", "tick group: last", "tick group: newly spawned",
+		};
+
+		void __fastcall Hook_FTickTaskManager_RunTickGroup(void* manager, int group, bool block)
+		{
+			const Scope scope(Prof::Kind::TickGroup, group >= 0 && group < static_cast<int>(std::size(kTickGroupNames)) ? kTickGroupNames[group] : "tick group: other");
+			FTickTaskManager_RunTickGroup_original(manager, group, block);
+		}
+
+		// Mostly sleeping, but the engine spends the last of the wait spinning: that part is counted as
+		// the wait's CPU time.
+		void __fastcall Hook_UEngine_UpdateTimeAndHandleMaxTickRate(void* engine)
+		{
+			const Scope scope(Prof::Kind::FrameWait, "waiting for the next frame");
+			const Prof::Ticks before = Recording() ? ThreadCycles() : 0;
+			UEngine_UpdateTimeAndHandleMaxTickRate_original(engine);
+			const Prof::Ticks after = Recording() ? ThreadCycles() : 0;
+			if (before != 0 && after > before)
+				g_recorder->AddWaitCycles(after - before);
+		}
+
+		// The world settings actor ticks the AI of many creatures itself instead of leaving it to the
+		// engine, so those ticks don't pass through FActorTickFunction. While it does, they are timed by
+		// creature.
+		void __fastcall Hook_APrimalWorldSettings_HandleDeferredTickActors(void* settings, float delta)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "creature AI ticked by the world settings");
+			const bool before = std::exchange(g_deferred_ticks, Recording());
+			APrimalWorldSettings_HandleDeferredTickActors_original(settings, delta);
+			g_deferred_ticks = before;
+		}
+
+		void __fastcall Hook_APrimalDinoAIController_Tick(UObject* controller, float delta)
+		{
+			if (!Recording() || !g_deferred_ticks)
+			{
+				APrimalDinoAIController_Tick_original(controller, delta);
+				return;
+			}
+			const UObject* pawn = PointerAt(controller, g_controller_pawn);
+			const UClass* type = ClassOf(pawn != nullptr ? pawn : controller);
+			const Scope scope(Prof::Kind::DeferredTick, type, type);
+			APrimalDinoAIController_Tick_original(controller, delta);
+		}
+
 		inline std::string UtcStamp()
 		{
 			const std::time_t now = std::time(nullptr);
@@ -568,14 +813,21 @@ namespace Profiler
 			}
 			recorder_->Replication().stages_timed = stages;
 
+			const bool engine = settings.profiler_engine && g_engine_checked;
+			if (settings.profiler_engine && !engine)
+				engine_note_ = "Engine stages were not timed: TimeEngineStages was turned on after the plugin loaded; reload the plugin itself (not only its config)\n";
+			Detail::g_controller_pawn = engine ? GetAddress(static_cast<const void*>(nullptr), kPawnField) : DWORD64{ 0 };
+			Detail::g_deferred_ticks = false;
+
 			using namespace Detail;
-			hooks_.reserve(19);
+			hooks_.reserve(9 + std::size(kReplicationFunctions) + std::size(kEngineFunctions));
 			hooks_.emplace_back(kActorTick, &Hook_FActorTickFunction_ExecuteTick, &FActorTickFunction_ExecuteTick_original);
 			hooks_.emplace_back(kComponentTick, &Hook_FActorComponentTickFunction_ExecuteTick, &FActorComponentTickFunction_ExecuteTick_original);
 			if (settings.profiler_events)
 				hooks_.emplace_back(kProcessEvent, &Hook_UObject_ProcessEvent, &UObject_ProcessEvent_original);
 			hooks_.emplace_back(kReplicate, &Hook_UNetDriver_ServerReplicateActors, &UNetDriver_ServerReplicateActors_original);
 			hooks_.emplace_back(kCollect, &Hook_Global_CollectGarbage, &Global_CollectGarbage_original);
+			hooks_.emplace_back(kTryCollect, &Hook_Global_TryCollectGarbage, &Global_TryCollectGarbage_original);
 			hooks_.emplace_back(kPurge, &Hook_Global_IncrementalPurgeGarbage, &Global_IncrementalPurgeGarbage_original);
 			hooks_.emplace_back(kNavigation, &Hook_UNavigationSystemV1_Tick, &UNavigationSystemV1_Tick_original);
 			hooks_.emplace_back(kTickables, &Hook_FTickableGameObject_TickObjects, &FTickableGameObject_TickObjects_original);
@@ -593,6 +845,31 @@ namespace Profiler
 				hooks_.emplace_back(kRepSend, &Hook_UShooterReplicationGraph_ReplicateActors, &UShooterReplicationGraph_ReplicateActors_original);
 				hooks_.emplace_back(kRepPreUpdate, &Hook_AActor_CallPreReplication, &AActor_CallPreReplication_original);
 				hooks_.emplace_back(kRepActor, &Hook_UActorChannel_ReplicateActor, &UActorChannel_ReplicateActor_original);
+			}
+
+			if (engine)
+			{
+				hooks_.emplace_back(kStageGather, &Hook_FTickTaskManager_StartFrame, &FTickTaskManager_StartFrame_original);
+				hooks_.emplace_back(kStageTickEnd, &Hook_FTickTaskManager_EndFrame, &FTickTaskManager_EndFrame_original);
+				hooks_.emplace_back(kStagePhysicsStart, &Hook_FStartPhysicsTickFunction_ExecuteTick, &FStartPhysicsTickFunction_ExecuteTick_original);
+				hooks_.emplace_back(kStagePhysicsEnd, &Hook_FEndPhysicsTickFunction_ExecuteTick, &FEndPhysicsTickFunction_ExecuteTick_original);
+				hooks_.emplace_back(kStageComponents, &Hook_UWorld_SendAllEndOfFrameUpdatesInternal, &UWorld_SendAllEndOfFrameUpdatesInternal_original);
+				hooks_.emplace_back(kStageStreamingState, &Hook_UWorld_InternalUpdateStreamingState, &UWorld_InternalUpdateStreamingState_original);
+				hooks_.emplace_back(kStageStreaming, &Hook_UWorld_UpdateLevelStreaming, &UWorld_UpdateLevelStreaming_original);
+				hooks_.emplace_back(kStageTracesStart, &Hook_UWorld_ResetAsyncTrace, &UWorld_ResetAsyncTrace_original);
+				hooks_.emplace_back(kStageTracesEnd, &Hook_UWorld_FinishAsyncTrace, &UWorld_FinishAsyncTrace_original);
+				hooks_.emplace_back(kStageReceive, &Hook_UIpNetDriver_TickDispatch, &UIpNetDriver_TickDispatch_original);
+				hooks_.emplace_back(kStageSend, &Hook_UNetDriver_TickFlush, &UNetDriver_TickFlush_original);
+				hooks_.emplace_back(kStageConnection, &Hook_UIpConnection_Tick, &UIpConnection_Tick_original);
+				hooks_.emplace_back(kStageGarbageCheck, &Hook_UEngine_ConditionalCollectGarbage, &UEngine_ConditionalCollectGarbage_original);
+				hooks_.emplace_back(kStageAsyncLoading, &Hook_Global_StaticTick, &Global_StaticTick_original);
+				hooks_.emplace_back(kStageStructureTrees, &Hook_APrimalStructure_ProcessTreeQueue, &APrimalStructure_ProcessTreeQueue_original);
+				hooks_.emplace_back(kStageStructureKills, &Hook_APrimalStructure_ProcessBulkCleanUpTreeKills, &APrimalStructure_ProcessBulkCleanUpTreeKills_original);
+				hooks_.emplace_back(kStageCoreTicker, &Hook_FTSTicker_Tick, &FTSTicker_Tick_original);
+				hooks_.emplace_back(kTickGroup, &Hook_FTickTaskManager_RunTickGroup, &FTickTaskManager_RunTickGroup_original);
+				hooks_.emplace_back(kFrameWait, &Hook_UEngine_UpdateTimeAndHandleMaxTickRate, &UEngine_UpdateTimeAndHandleMaxTickRate_original);
+				hooks_.emplace_back(kDeferredTicks, &Hook_APrimalWorldSettings_HandleDeferredTickActors, &APrimalWorldSettings_HandleDeferredTickActors_original);
+				hooks_.emplace_back(kDinoAITick, &Hook_APrimalDinoAIController_Tick, &APrimalDinoAIController_Tick_original);
 			}
 
 			// Everything is installed: start recording. Nothing after this line throws.
@@ -633,7 +910,7 @@ namespace Profiler
 			if (cpu_ms >= 200.0 && start_cycles_ != 0 && end_cycles > start_cycles_)
 				report.cycles_per_ms = static_cast<double>(end_cycles - start_cycles_) / cpu_ms;
 
-			std::string summary = Prof::FormatSummary(*recorder_, report, summary_rows_) + plugin_note_ + replication_note_;
+			std::string summary = Prof::FormatSummary(*recorder_, report, summary_rows_) + plugin_note_ + replication_note_ + engine_note_;
 			return std::make_shared<const Reports>(std::move(recorder_), report, std::move(summary), folder);
 		}
 
@@ -669,6 +946,7 @@ namespace Profiler
 		std::unique_ptr<Prof::Recorder> recorder_;
 		std::string plugin_note_;
 		std::string replication_note_;
+		std::string engine_note_;
 		std::unique_ptr<PluginCallbacks<Detail::Scope>> plugins_;
 		std::vector<PluginGuards::HookGuard> hooks_;   // last: removed first
 	};

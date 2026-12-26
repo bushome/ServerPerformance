@@ -119,7 +119,8 @@ on every setting. It is a reference copy: the plugin only reads `config.json`.
 |---|---|---|
 | `AutoGC_Enabled` | `false` | Request a collection every `AutoGC_Interval_Minutes`. Off because tuning the engine's own schedule works better (see below). `ServerPerformance.ForceGC` works either way. |
 | `AutoGC_Interval_Minutes` | `15` | 1 to 1440, counted from when the world loaded (and from each reload). |
-| `FullPurge` | `false` | `true`: ask for everything unreachable to be destroyed in one frame. `false`: ask for it to be spread over the next frames. On ASA ARK's server does a full purge on every collection anyway, so this makes no practical difference there. |
+| `FullPurge` | `false` | `true`: ask for everything unreachable to be destroyed in one frame. `false`: ask for it to be spread over the next frames. On ASA ARK's server does a full purge on every collection anyway, so this only matters with `SpreadDestroy_Ms` on. |
+| `SpreadDestroy_Ms` | `0` | Above 0: after a collection has found the unused objects, destroy them over the following frames, up to this many milliseconds in each, instead of all at once. `5` is a good start. `0` = off, 0 to 50. See [Spreading a collection](#spreading-a-collection). |
 | `PostBootRelease_Minutes` | `0` | One requested collection this many minutes after the map loads. `0` = off. See [Memory after a boot](#memory-after-a-boot). |
 | `ReleaseAbovePrivate_MB` | `0` | Also release whenever the server's private memory is over this many MB (checked every 10 s). `0` = off. |
 | `ReleaseCooldown_Minutes` | `60` | At least this long between memory-limit releases. 1 to 1440. |
@@ -180,6 +181,26 @@ Measured on a Lost Colony live save on the test server (about 1.9 million object
 
 These settings exist only on ASA; on ASE the log shows them as `not found`.
 
+#### Spreading a collection
+
+A collection first finds the unused objects, which needs the game to stand still, and then destroys them.
+Unreal can spread the second part over later frames, but ARK's server always asks for all of it at once.
+`GarbageCollection.SpreadDestroy_Ms` changes that request, and sets `gc.IncrementalGCTimePerFrame` (ARK's
+own value is 0.05, 50 ms a frame) unless `ConsoleVariables` already has it.
+
+- Only the destroying part gets shorter. How much that is depends on how much there is to destroy.
+- Finding the unused objects still freezes the server once per collection.
+- `ServerPerformance.ForceGC full` and the memory releases still do everything at once.
+- The engine shrinks its object lookup tables only after a full purge, so with this on they keep their
+  largest size. The space is reused.
+- Leave `gc.AllowIncrementalReachability` at 0. ARK's full purges keep that experimental mode from doing
+  anything; with this setting on, turning it on would really spread the finding part, with the risks
+  described above.
+- ARK never runs this way itself, so test it with your full mod list before using it on a live server.
+
+`ServerPerformance.Stats` shows how many collections there were and how long the last and longest froze
+the server.
+
 #### Memory after a boot
 
 ARK servers load most of what they need at startup and keep it resident; the engine's routine
@@ -224,7 +245,7 @@ server); "not read" means nobody has checked it yet, so run that command to see 
 | Variable | ARK value | Shipped | What it does | Finding |
 |---|---|---|---|---|
 | `gc.UnreachableObjectsFullPurgeThreshold` | 25000 | - | Waiting objects that force a full purge. | No practical effect: ARK does a full purge on every collection anyway. |
-| `gc.IncrementalGCTimePerFrame` | 0.05 | - | Seconds per frame for an incremental purge. | No practical effect, for the same reason. |
+| `gc.IncrementalGCTimePerFrame` | 0.05 | - | Seconds per frame for an incremental purge. | Used only with `SpreadDestroy_Ms`, which sets it. |
 | `gc.LowMemory.IncrementalGCTimePerFrame` | not read | - | The same, in low-memory mode. | No practical effect expected. |
 | `gc.IncrementalBeginDestroyEnabled` | 1 | - | Destroy objects incrementally with a per-frame time limit. | Already on. |
 | `gc.AllowParallelGC` | 1 | - | Scan objects on several threads. | Already on. Collection time also depends on the cores Process Lasso gives the server. |
@@ -288,6 +309,7 @@ line in `ServerPerformance.Stats` shows whether players are hitting their limit 
 | Setting | Default | Meaning |
 |---|---|---|
 | `GridUpdate_Frames` | `1` | Refresh the replication graph's grid of moving actors every this many frames. `1` = every frame, the engine's own behaviour, with no hook. 1 to 10. |
+| `GridUpdate_MaxPostpone_Frames` | `2` | When a refresh is due in a frame that is already running long, wait for a shorter one, at most this many frames. `0` = never wait. 0 to 10. Only used while `GridUpdate_Frames` is above 1. |
 
 The server keeps a grid of its creatures to work out which ones are near which player. The engine goes
 through every creature in it every frame to refresh it, wherever the players are, so on a map with
@@ -296,11 +318,16 @@ tens of thousands of creatures it can be most of the cost of replication. A
 
 With `3`, two refreshes out of three are skipped. A creature that spawns or comes into a player's range can
 show up two frames later. Creatures already in view are still sent as before. The frame that does the
-refresh costs the same as without the setting, so the average falls but the longest frames don't. No
-refresh is skipped while the engine is still destroying objects after a garbage collection.
+refresh costs the same as without the setting. No refresh is skipped while the engine is still destroying
+objects after a garbage collection.
 
-It can be changed or turned off with `ServerPerformance.Reload`. `ServerPerformance.Stats` shows how many
-refreshes were skipped.
+A refresh that falls in a frame something else has already made long would make that hitch worse, so it
+waits for a shorter frame, up to `GridUpdate_MaxPostpone_Frames`. "Long" means at least 5 ms and 35% more work
+than the recent average before the refresh is reached, so it adapts to how busy the server is. With `3` and
+`2`, a creature can show up four frames later at worst.
+
+Both can be changed or turned off with `ServerPerformance.Reload`. `ServerPerformance.Stats` shows how many
+refreshes were held back, and how many of those because the frame was running long.
 
 ### Stats
 
@@ -324,6 +351,7 @@ refreshes were skipped.
 | `TimeBlueprintEvents` | `true` | Also time `UObject::ProcessEvent`, where Blueprint events (ReceiveTick, timers, custom events) and RPCs run. This is what names mod Blueprints. It is the busiest hook, so `false` lowers the overhead. |
 | `TimePluginCallbacks` | `true` | Also time the every-frame and one-second callbacks of the other plugins, so the summary shows what each plugin costs by name. |
 | `TimeReplicationStages` | `true` | Also time each stage of replication, count the actors it handles and name the classes behind them. It times every actor sent, so `false` lowers the overhead with many players on. Turning it on needs the plugin reloaded, not only its config. |
+| `TimeEngineStages` | `true` | Also time the stages of the engine's own frame, the creature AI the world settings actor ticks, and the time left between the stages. Turning it on needs the plugin reloaded, not only its config. |
 | `TraceSlowestFrames` | `10` | Slowest frames written to the trace file with every timed call in them. `0` = no trace file. |
 | `TraceMinCall_Microseconds` | `50` | Shortest call written to the trace. Shorter calls still count in the summary and the CSV. |
 | `SummaryRows` | `15` | Rows in the summary's top list. The CSV always has every row. |
@@ -343,7 +371,7 @@ everything inside it) and exclusive time (minus the timed calls inside it):
 | `ComponentTick` | `FActorComponentTickFunction::ExecuteTick` | the component's class |
 | `Event` | `UObject::ProcessEvent` (if `TimeBlueprintEvents`) | the function (`.../BP_Thing_C:ReceiveTick`) |
 | `Replication` | `UNetDriver::ServerReplicateActors` | - |
-| `GarbageCollect` | `CollectGarbage` | - |
+| `GarbageCollect` | `CollectGarbage`, `TryCollectGarbage` | - |
 | `GarbagePurge` | `IncrementalPurgeGarbage` | - |
 | `Navigation` | `UNavigationSystemV1::Tick` | - |
 | `Tickables` | `FTickableGameObject::TickObjects` | - |
@@ -353,6 +381,10 @@ everything inside it) and exclusive time (minus the timed calls inside it):
 | `RepGrid`, `RepGather` | the graph's grids and gathering nodes (if `TimeReplicationStages`) | the node's class |
 | `RepPreUpdate` | `AActor::CallPreReplication` (if `TimeReplicationStages`) | the actor's class |
 | `RepActor` | `UActorChannel::ReplicateActor` (if `TimeReplicationStages`) | the actor's class |
+| `TickGroup` | `FTickTaskManager::RunTickGroup` (if `TimeEngineStages`) | the tick group |
+| `EngineStage` | 18 other parts of the engine's frame (if `TimeEngineStages`) | the stage |
+| `DeferredTick` | `APrimalDinoAIController::Tick`, when the world settings actor calls it (if `TimeEngineStages`) | the creature's class |
+| `FrameWait` | `UEngine::UpdateTimeAndHandleMaxTickRate` (if `TimeEngineStages`) | - |
 
 A Blueprint calling another Blueprint function stays inside the event that started it, so a heavy
 graph shows up as its event (often `ReceiveTick` or a timer), with the class path naming the mod.
@@ -387,13 +419,27 @@ grids' contents are counted once per capture, which takes several ms in that one
 them as `RepInGrid` rows, with the number of actors under `calls`. While the stages are timed, the
 `Replication` row's exclusive time is only what is left outside them; its inclusive time is the total.
 
+**Engine stages.** The summary lists the parts of the engine's frame with their time per frame, how much
+of that is outside the timed calls inside them, and the longest single one. For a tick group, that second
+figure is scheduling plus the tick functions that belong to neither an actor nor a component. Stages can be
+inside one another: replication is part of `network: replicate and send`, and the creature AI is part of the
+world settings actor's tick.
+
+Below that comes the time between the stages that no timed call accounts for, with the stages on either side
+of it and the frame its longest one was in. Timers run between the tick groups and `Tickables`. The profiler
+doesn't time those as a stage; the Blueprint functions they call are listed as events, and what is left
+shows up there.
+
+Waiting for the next frame is on its own line and isn't counted as timed work. A server that can't keep up
+with its frame rate limit hardly waits.
+
 **What you get.** When the capture ends (or `ServerPerformance.Profile stop`), the summary goes to
 the API log and the stats log, and three files go to `ArkApi/Plugins/ServerPerformance/Profiles`:
 
 - `Profile_<time>_UTC.txt`: the summary. Frames and their average and longest length, the game
   thread's CPU use over the capture (100% = one core flat out), how much of each frame's CPU the timed
-  calls account for, totals by kind, the top classes and functions by exclusive time, replication by
-  stage, and the time spent in each plugin's callbacks.
+  calls account for, totals by kind, the top classes and functions by exclusive time, the engine's stages,
+  replication by stage, and the time spent in each plugin's callbacks.
 - `Profile_<time>_UTC.csv`: every class and function timed, with calls, exclusive and inclusive
   time (total and per frame) and its longest single call.
 - `Profile_<time>_UTC_slowest_frames.json`: the slowest frames with every timed call in them at
@@ -411,9 +457,9 @@ run slightly slower while profiling. The files are written on a separate
 thread, a moment after the summary appears.
 
 **Unloading.** A running capture is dropped (hooks removed, nothing written) when the plugin is
-unloaded or hot-reloaded through the API. Don't unload the plugin with an in-game console command
-while a capture is running: that command itself runs inside one of the timed functions. RCON and the
-file-drop reload are fine.
+unloaded or hot-reloaded through the API. Don't unload the plugin with a command, in-game or over RCON,
+while a capture is running: the command itself runs inside one of the timed functions. The file-drop
+reload is fine.
 
 ## Commands
 
@@ -504,6 +550,7 @@ logic_tests.exe configs\config.commented.json --shipped
 | `src\Main.cpp` | Timer, console-variable apply/reapply/restore, timed GC, structure pass, stats, commands. |
 | `src\EngineBridge.h` | Engine access for AsaApi: running console commands and capturing their output, GC requests, frame counter, UObject array, process memory, and the load-time symbol check. |
 | `src\GridUpdate.h` | The replication grid throttle: its hook and the checks that let an update run anyway. |
+| `src\SpreadPurge.h` | Spreads the destroying part of a collection over later frames. |
 | `src\PerfLogic.h` | Config parsing, name/value checks, reply parsing, tick-rate window, stats text. No game dependencies. |
 | `src\Profiler.h` | The profiler's hooks, game-thread filter and capture (installs the hooks, removes them, writes the reports). |
 | `src\PluginCallbacks.h` | Finds other plugins' tick and timer callbacks in AsaApi and wraps them with a timer during a capture. |

@@ -20,10 +20,16 @@
     "AutoGC_Interval_Minutes": 15,
 
     // true: ask for a full purge (everything unreachable destroyed in one frame). false: ask for an
-    // incremental purge spread over the next frames. On ASA this makes no difference in practice:
-    // ARK's dedicated server does a full purge on every collection, and also when more than
-    // gc.UnreachableObjectsFullPurgeThreshold objects (25000) are waiting.
+    // incremental purge spread over the next frames. ARK's dedicated server does a full purge on
+    // every collection whatever is asked for, so this only matters with SpreadDestroy_Ms on.
     "FullPurge": false,
+
+    // Shortens the freeze of every collection, the engine's own included. Finding the unused objects
+    // is always one freeze; with this above 0, destroying them is spread over the following frames, up
+    // to this many milliseconds in each. 5 is a good start. 0 = off: everything at once, as ARK does it.
+    // It sets gc.IncrementalGCTimePerFrame too (unless ConsoleVariables has it). 0 to 50. Try it on a
+    // test server first: ARK never spreads this itself, so mods have not been run this way.
+    "SpreadDestroy_Ms": 0,
 
     // Memory release. Each release below is one requested collection (a hiccup of a fraction of a
     // second), followed 2 minutes later by a "Memory release" line in the API log and stats log with
@@ -165,7 +171,12 @@
     // creature that spawns or comes into range can show up 2 frames later (under 0.1 s at 30 fps);
     // creatures already in view update as before. The saving is an average: the frame that does the
     // refresh costs the same as now. Test it on one server first. 1 to 10. ASA only.
-    "GridUpdate_Frames": 1
+    "GridUpdate_Frames": 1,
+
+    // When a refresh is due in a frame that is already running long, wait for a shorter one, at most
+    // this many frames. It keeps the refresh from landing on top of another plugin's or mod's hitch.
+    // 0 = never wait. 0 to 10. Only used while GridUpdate_Frames is above 1.
+    "GridUpdate_MaxPostpone_Frames": 2
   },
 
   // Periodic stats, written to ServerPerformance_stats.log in this plugin's folder (one line each).
@@ -233,6 +244,12 @@
     // false lowers the overhead with many players on. Turning it on needs the plugin reloaded, not
     // only its config.
     "TimeReplicationStages": true,
+
+    // true: also time the stages of the engine's own frame (tick groups, physics, end-of-frame
+    // updates, network, streaming, structure clean-up and so on), the creature AI the world settings
+    // actor ticks, and the time left between the stages. Turning it on needs the plugin reloaded, not
+    // only its config.
+    "TimeEngineStages": true,
 
     // How many of the slowest frames go into the trace file with every timed call in them, and the
     // shortest call written there (shorter ones still count in the summary and the CSV).

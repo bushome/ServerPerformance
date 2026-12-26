@@ -14,6 +14,8 @@
 //     and puts the class defaults back when turned off or unloaded.
 //   * Optional replication grid throttle: updates the positions in the replication graph's grid of
 //     moving actors every Nth frame instead of every frame (GridUpdate.h).
+//   * Optional spread collections: what a garbage collection found unused is destroyed over the
+//     following frames instead of all at once (SpreadPurge.h).
 //   * Hitch log: any one-second sample below Stats.HitchThreshold_TicksPerSecond is written to the
 //     stats log with its length, so a freeze can be matched to what ran at that moment.
 //   * Stats: real server tick rate (from the engine's frame counter), UObject counts, dino and
@@ -24,9 +26,10 @@
 //     plugins' callbacks on the game thread for a set time, then writes a summary, a CSV and a trace
 //     of the slowest frames (Profiler.h, PluginCallbacks.h, ProfileLogic.h).
 //
-// The only hooks are the replication grid's, which exists only while that setting is on, and the
-// profiler's, which exist only while a capture runs. Everything else runs from the server API's one-second timer and the RCON / admin console commands, all on
-// the game thread.
+// The only hooks are the replication grid's and the spread collections', which exist only while those
+// settings are on, and the profiler's, which exist only while a capture runs. The grid throttle also has an every-frame callback
+// that notes the time. Everything else runs from the server API's one-second timer and the RCON / admin
+// console commands, all on the game thread.
 
 #include "API/ARK/Ark.h"
 #include "Logger/spdlog/async_logger.h"
@@ -46,6 +49,7 @@
 
 #include "EngineBridge.h"
 #include "GridUpdate.h"
+#include "SpreadPurge.h"
 #include "PerfLogic.h"
 #include "PluginGuards.h"
 #include "Profiler.h"
@@ -351,10 +355,14 @@ namespace
 	long long g_forced_gcs = 0;
 	long long g_last_gc = -1;
 
+	std::unique_ptr<SpreadPurge::Spreader> g_spread;   // reset in Plugin_Unload
+
 	bool RequestGC(bool full_purge, const char* reason)
 	{
 		if (!Engine::RequestGarbageCollection(full_purge))
 			return false;
+		if (full_purge && g_spread)
+			g_spread->KeepNextFull();
 		++g_forced_gcs;
 		g_last_gc = g_clock;
 		Periodic("GC requested ({}, {})", full_purge ? "full purge" : "incremental purge", reason);
@@ -642,14 +650,43 @@ namespace
 		try
 		{
 			if (g_grid)
-				g_grid->SetFrames(frames);
+				g_grid->Set(frames, g_settings.grid_max_postpone);
 			else
-				g_grid = std::make_unique<GridUpdate::Throttle>(frames);
-			Log::GetLog()->info("Replication grid: positions updated every {} frames", frames);
+				g_grid = std::make_unique<GridUpdate::Throttle>(frames, g_settings.grid_max_postpone);
+			Log::GetLog()->info("Replication grid: positions updated every {} frames, waiting up to {} more for a frame that isn't running long",
+				frames, g_settings.grid_max_postpone);
 		}
 		catch (const std::exception& exception)
 		{
 			Log::GetLog()->error("Replication grid: left as it was: {}", exception.what());
+		}
+	}
+
+	// Plugin_Init (once the names are checked) and Reload, both on the game thread.
+	void ApplySpreadSetting()
+	{
+		if (g_settings.spread_destroy_ms <= 0.0)
+		{
+			if (g_spread)
+				Log::GetLog()->info("Garbage collection: everything unused is destroyed at once again");
+			g_spread.reset();
+			return;
+		}
+		if (!SpreadPurge::g_checked)
+		{
+			Log::GetLog()->error("GarbageCollection.SpreadDestroy_Ms was turned on after the plugin loaded; reload the plugin itself (not only its config) to use it");
+			return;
+		}
+		try
+		{
+			if (!g_spread)
+				g_spread = std::make_unique<SpreadPurge::Spreader>();
+			Log::GetLog()->info("Garbage collection: unused objects are destroyed over later frames, up to {} ms in each",
+				Perf::FormatNumber(g_settings.spread_destroy_ms));
+		}
+		catch (const std::exception& exception)
+		{
+			Log::GetLog()->error("Garbage collection: left as it was: {}", exception.what());
 		}
 	}
 
@@ -659,6 +696,7 @@ namespace
 		try
 		{
 			loaded = LoadSettings();
+			Perf::AddSpreadDestroyCVar(loaded);
 		}
 		catch (const std::exception& exception)
 		{
@@ -871,6 +909,9 @@ namespace
 		if (ReloadSettings(error))
 		{
 			ApplyGridSetting();
+			ApplySpreadSetting();
+			if (g_settings.spread_destroy_ms > 0.0 && !g_spread)
+				return PROJECT_NAME ": config reloaded, but GarbageCollection.SpreadDestroy_Ms is not active; the API log says why";
 			if (g_settings.grid_update_frames > 1 && !g_grid)
 				return PROJECT_NAME ": config reloaded, but Replication.GridUpdate_Frames is not active; the API log says why";
 			return PROJECT_NAME ": config reloaded";
@@ -888,6 +929,8 @@ namespace
 		std::string text = Perf::FormatStatsText(snapshot, mode == "verbose");
 		if (g_grid)
 			text += "\n" + g_grid->Describe();
+		if (g_spread)
+			text += "\n" + g_spread->Describe();
 		return text;
 	}
 
@@ -1104,7 +1147,7 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	// worked around by turning it off instead of losing the whole plugin.
 	if (g_settings.profiler)
 	{
-		Profiler::RequireSymbols(g_settings.profiler_replication);
+		Profiler::RequireSymbols(g_settings.profiler_replication, g_settings.profiler_engine);
 		g_profiler_available = true;
 	}
 
@@ -1112,6 +1155,9 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	if (g_settings.grid_update_frames > 1 || (g_settings.profiler && g_settings.profiler_replication))
 		GridUpdate::RequireSymbols();
 	ApplyGridSetting();
+	if (g_settings.spread_destroy_ms > 0.0 || g_settings.profiler)
+		SpreadPurge::RequireSymbols();
+	ApplySpreadSetting();
 
 	for (const CommandEntry& command : kCommands)
 	{
@@ -1130,6 +1176,7 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 	g_registrations.clear(); // removes the commands and the timer
 	g_capture.reset();       // a running capture is dropped: its hooks are removed, nothing is written
 	g_grid.reset();          // the engine updates its grid every frame again
+	g_spread.reset();        // collections destroy everything at once again
 	g_requested_capture = 0;
 	g_profiler_available = false;
 
