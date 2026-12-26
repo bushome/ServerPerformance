@@ -20,7 +20,7 @@ rate, UObject counts, dino and structure counts, memory and network, on demand a
 with every server stall logged by time and length. `ServerPerformance.CVar` reads or sets any console
 variable live, so values can be tried on a running server before they go into the config.
 On ASA, `ServerPerformance.Profile` times the game thread for a set time (actor and component ticks by
-class, Blueprint events by function, replication, garbage collection) and writes a summary, a CSV and a
+class, Blueprint events by function, replication, garbage collection, other plugins' callbacks by plugin) and writes a summary, a CSV and a
 trace of the slowest frames that opens in Perfetto: a stand-in for Unreal Insights on a server build
 that has its tracing compiled out.
 

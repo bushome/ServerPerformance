@@ -303,6 +303,7 @@ line in `ServerPerformance.Stats` shows whether players are hitting their limit 
 | `DefaultCapture_Seconds` | `60` | Capture length when the command gives none. 5 to 3600. |
 | `MaxCapture_Seconds` | `600` | Longest capture the command accepts. 5 to 3600. |
 | `TimeBlueprintEvents` | `true` | Also time `UObject::ProcessEvent`, where Blueprint events (ReceiveTick, timers, custom events) and RPCs run. This is what names mod Blueprints. It is the busiest hook, so `false` lowers the overhead. |
+| `TimePluginCallbacks` | `true` | Also time the every-frame and one-second callbacks of the other plugins, so the summary shows what each plugin costs by name. |
 | `TraceSlowestFrames` | `10` | Slowest frames written to the trace file with every timed call in them. `0` = no trace file. |
 | `TraceMinCall_Microseconds` | `50` | Shortest call written to the trace. Shorter calls still count in the summary and the CSV. |
 | `SummaryRows` | `15` | Rows in the summary's top list. The CSV always has every row. |
@@ -326,18 +327,33 @@ everything inside it) and exclusive time (minus the timed calls inside it):
 | `GarbagePurge` | `IncrementalPurgeGarbage` | - |
 | `Navigation` | `UNavigationSystemV1::Tick` | - |
 | `Tickables` | `FTickableGameObject::TickObjects` | - |
+| `PluginTick` | none: AsaApi's every-frame callbacks (if `TimePluginCallbacks`) | the callback (`Plugin: callback ID`) |
+| `PluginTimer` | none: AsaApi's one-second callbacks (if `TimePluginCallbacks`) | the callback (`Plugin: callback ID`) |
 
 A Blueprint calling another Blueprint function stays inside the event that started it, so a heavy
 graph shows up as its event (often `ReceiveTick` or a timer), with the class path naming the mod.
-Plugin code shows up as time inside whatever engine function it hooks, or as engine work outside the
-timed calls.
+
+**Plugins.** The summary lists every plugin whose callbacks ran, with their time per frame (including
+the engine calls they caused) and the longest single callback. What to know when reading it:
+
+- Work a plugin does inside its own hooks isn't in its row. It shows up as time inside the engine
+  function it hooks, or as engine work outside the timed calls.
+- Delayed and repeating tasks made with `API::Timer` run from AsaApi's own callback, so they are listed
+  under AsaApi, all plugins together. So are the replies to web requests made with `API::Requests`.
+- ServerPerformance's own callback and work on a plugin's own threads aren't listed.
+- A plugin loaded during a capture isn't timed until the next one.
+
+AsaApi has no public way to list callbacks, so the profiler finds them in its memory and checks the
+place with a callback of its own first. If an AsaApi update moves them, the summary says that plugin
+callbacks were not timed, and everything else works as before.
 
 **What you get.** When the capture ends (or `ServerPerformance.Profile stop`), the summary goes to
 the API log and the stats log, and three files go to `ArkApi/Plugins/ServerPerformance/Profiles`:
 
 - `Profile_<time>_UTC.txt`: the summary. Frames and their average and longest length, the game
   thread's CPU use over the capture (100% = one core flat out), how much of each frame's CPU the timed
-  calls account for, totals by kind, and the top classes and functions by exclusive time.
+  calls account for, totals by kind, the top classes and functions by exclusive time, and the time
+  spent in each plugin's callbacks.
 - `Profile_<time>_UTC.csv`: every class and function timed, with calls, exclusive and inclusive
   time (total and per frame) and its longest single call.
 - `Profile_<time>_UTC_slowest_frames.json`: the slowest frames with every timed call in them at
@@ -348,7 +364,7 @@ Reading it: if the timed calls account for most of the CPU per frame, the top of
 answer. If they account for little while CPU is near 100%, the time is in engine work that isn't
 hooked (or in a plugin's own hook), which narrows where to look next.
 
-**Cost.** Nothing is hooked between captures. During one, every timed call costs a little extra
+**Cost.** A capture starts within a second of the command. Nothing is hooked between captures. During one, every timed call costs a little extra
 (a clock read and a table lookup), and the first call of each new class or function also looks up its
 name, which is timed and reported as overhead rather than charged to the call. Expect the server to
 run slightly slower while profiling. The files are written on a separate
@@ -449,6 +465,7 @@ logic_tests.exe configs\config.commented.json --shipped
 | `src\EngineBridge.h` | Engine access for AsaApi: running console commands and capturing their output, GC requests, frame counter, UObject array, process memory, and the load-time symbol check. |
 | `src\PerfLogic.h` | Config parsing, name/value checks, reply parsing, tick-rate window, stats text. No game dependencies. |
 | `src\Profiler.h` | The profiler's hooks, game-thread filter and capture (installs the hooks, removes them, writes the reports). |
+| `src\PluginCallbacks.h` | Finds other plugins' tick and timer callbacks in AsaApi and wraps them with a timer during a capture. |
 | `src\ProfileLogic.h` | The profiler's counting and its summary, CSV and trace output. No game dependencies. |
 | `configs\config.json` | Default configuration. |
 | `configs\config.commented.json` | The same configuration with every setting explained. Not read by the plugin. |

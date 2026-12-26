@@ -5,7 +5,9 @@
 // While a capture runs, a handful of engine functions are hooked and every call to them on the game
 // thread is timed: actor and component ticks (grouped by class), UObject::ProcessEvent (Blueprint
 // events and RPCs, grouped by function), replication, garbage collection and purging, the navigation
-// system and tickable objects. The counting itself is in ProfileLogic.h.
+// system and tickable objects. Other plugins' tick and timer callbacks are timed too, by replacing
+// them with timed wrappers for the length of the capture (PluginCallbacks.h). The counting itself is
+// in ProfileLogic.h.
 //
 // The hooks exist only during a capture: Capture installs them when it is made and its HookGuards
 // remove them when it finishes or is destroyed. Between captures this file costs nothing.
@@ -33,6 +35,7 @@
 #include <vector>
 
 #include "PerfLogic.h"
+#include "PluginCallbacks.h"
 #include "PluginGuards.h"
 #include "ProfileLogic.h"
 
@@ -137,7 +140,7 @@ namespace Profiler
 		class Scope
 		{
 		public:
-			Scope(Prof::Kind kind, const void* key, const UObject* name_source) noexcept
+			Scope(Prof::Kind kind, const void* key, const UObject* name_source = nullptr) noexcept
 			{
 				if (!Recording())
 					return;
@@ -328,7 +331,8 @@ namespace Profiler
 	};
 
 	// One capture. Making it installs the hooks (and throws, with nothing left installed, if one
-	// can't be); Finish() or destroying it removes them. Make and destroy it on the game thread.
+	// can't be); Finish() or destroying it removes them. Make and destroy it on the game thread, and
+	// make it from the plugin's own timer callback (PluginCallbacks.h explains why).
 	class Capture
 	{
 	public:
@@ -355,6 +359,13 @@ namespace Profiler
 			options.min_trace_event_ticks = static_cast<Prof::Ticks>(ticks_per_us * settings.profiler_trace_min_us);
 			recorder_ = std::make_unique<Prof::Recorder>(options, start_ticks_);
 
+			if (settings.profiler_plugins)
+			{
+				plugins_ = std::make_unique<PluginCallbacks<Detail::Scope>>(*recorder_);
+				if (!plugins_->Problem().empty())
+					plugin_note_ = "Plugin callbacks were not timed: " + plugins_->Problem() + "\n";
+			}
+
 			using namespace Detail;
 			hooks_.reserve(8);
 			hooks_.emplace_back(kActorTick, &Hook_FActorTickFunction_ExecuteTick, &FActorTickFunction_ExecuteTick_original);
@@ -374,7 +385,7 @@ namespace Profiler
 		~Capture()
 		{
 			Stop();
-			// hooks_ is declared last, so it is destroyed (unhooked) before the recorder.
+			// hooks_ and plugins_ are declared last, so they are gone before the recorder.
 		}
 
 		Capture(const Capture&) = delete;
@@ -405,7 +416,7 @@ namespace Profiler
 			if (cpu_ms >= 200.0 && start_cycles_ != 0 && end_cycles > start_cycles_)
 				report.cycles_per_ms = static_cast<double>(end_cycles - start_cycles_) / cpu_ms;
 
-			std::string summary = Prof::FormatSummary(*recorder_, report, summary_rows_);
+			std::string summary = Prof::FormatSummary(*recorder_, report, summary_rows_) + plugin_note_;
 			return std::make_shared<const Reports>(std::move(recorder_), report, std::move(summary), folder);
 		}
 
@@ -415,6 +426,7 @@ namespace Profiler
 			if (Detail::g_recorder == recorder_.get())
 				Detail::g_recorder = nullptr;
 			++Detail::g_generation;
+			plugins_.reset(); // the plugins get their own callbacks back
 			hooks_.clear();   // each guard disables its hook (and logs, never throws, if it can't)
 		}
 
@@ -438,6 +450,8 @@ namespace Profiler
 		double start_cpu_ms_ = -1.0;
 		std::chrono::steady_clock::time_point started_;
 		std::unique_ptr<Prof::Recorder> recorder_;
+		std::string plugin_note_;
+		std::unique_ptr<PluginCallbacks<Detail::Scope>> plugins_;
 		std::vector<PluginGuards::HookGuard> hooks_;   // last: removed first
 	};
 } // namespace Profiler

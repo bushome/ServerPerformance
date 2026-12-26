@@ -37,6 +37,8 @@ namespace Prof
 		GarbagePurge,     // destroying what a collection found, spread over frames
 		Navigation,       // the navigation system's tick
 		Tickables,        // FTickableGameObject: subsystems and other non-actor tickers
+		PluginTick,       // a plugin's every-frame callback, keyed by the callback
+		PluginTimer,      // a plugin's one-second callback, keyed by the callback
 		Count
 	};
 
@@ -52,6 +54,8 @@ namespace Prof
 		case Kind::GarbagePurge: return "GarbagePurge";
 		case Kind::Navigation: return "Navigation";
 		case Kind::Tickables: return "Tickables";
+		case Kind::PluginTick: return "PluginTick";
+		case Kind::PluginTimer: return "PluginTimer";
 		default: return "?";
 		}
 	}
@@ -76,6 +80,7 @@ namespace Prof
 		Kind kind = Kind::Count;
 		const void* key = nullptr;
 		std::string name;
+		std::string plugin;   // the plugin it belongs to; empty for anything but plugin callbacks
 		Stat stat;
 	};
 
@@ -138,6 +143,12 @@ namespace Prof
 		{
 			if (index < entries_.size() && !name.empty())
 				entries_[index].name = std::move(name);
+		}
+
+		void SetPlugin(std::uint32_t index, std::string plugin)
+		{
+			if (index < entries_.size())
+				entries_[index].plugin = std::move(plugin);
 		}
 
 		std::uint64_t CurrentFrame() const { return current_.number; }
@@ -348,6 +359,42 @@ namespace Prof
 		return order;
 	}
 
+	// "ArkShop" for "D:\\...\\ArkShop.dll": a DLL's file name up to its first dot.
+	inline std::string ModuleLabel(const std::string& path)
+	{
+		const std::size_t slash = path.find_last_of("\\/");
+		std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+		name.resize((std::min)(name.find('.'), name.size()));
+		return name.empty() ? "(unknown)" : name;
+	}
+
+	// One plugin's callbacks added up.
+	struct PluginTotal
+	{
+		std::string plugin;
+		Ticks inclusive = 0;   // everything its callbacks did, including engine calls they caused
+		Ticks longest = 0;     // longest single callback
+	};
+
+	// Every plugin with a callback that ran, largest inclusive time first.
+	inline std::vector<PluginTotal> PluginTotals(const Recorder& recorder)
+	{
+		std::vector<PluginTotal> totals;
+		for (const Entry& e : recorder.Entries())
+		{
+			if (e.plugin.empty() || e.stat.calls == 0)
+				continue;
+			auto it = std::find_if(totals.begin(), totals.end(), [&](const PluginTotal& t) { return t.plugin == e.plugin; });
+			if (it == totals.end())
+				it = totals.insert(totals.end(), PluginTotal{ e.plugin, 0, 0 });
+			it->inclusive += e.stat.inclusive;
+			it->longest = (std::max)(it->longest, e.stat.longest);
+		}
+		std::stable_sort(totals.begin(), totals.end(),
+			[](const PluginTotal& a, const PluginTotal& b) { return a.inclusive > b.inclusive; });
+		return totals;
+	}
+
 	inline std::string CsvField(const std::string& text)
 	{
 		if (text.find_first_of(",\"\r\n") == std::string::npos)
@@ -445,6 +492,13 @@ namespace Prof
 			++shown;
 			out += "  " + Fixed(Ms(e.stat.exclusive, tpm) * per, 3) + "  " + Fixed(static_cast<double>(e.stat.calls) * per, 1)
 				+ "  " + Fixed(Ms(e.stat.longest, tpm), 2) + "  " + KindName(e.kind) + " " + e.name + "\n";
+		}
+		const std::vector<PluginTotal> plugins = PluginTotals(recorder);
+		if (!plugins.empty())
+		{
+			out += "Plugin callbacks by plugin (ms per frame including what they call, longest callback ms):\n";
+			for (const PluginTotal& p : plugins)
+				out += "  " + Fixed(Ms(p.inclusive, tpm) * per, 3) + "  " + Fixed(Ms(p.longest, tpm), 2) + "  " + p.plugin + "\n";
 		}
 		if (recorder.Overhead() > 0)
 			out += "Profiler naming overhead (excluded): " + Fixed(Ms(recorder.Overhead(), tpm), 1) + " ms\n";

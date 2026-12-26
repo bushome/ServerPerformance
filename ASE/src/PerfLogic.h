@@ -247,6 +247,7 @@ namespace Perf
 		int profiler_default_seconds = 60;
 		int profiler_max_seconds = 600;
 		bool profiler_events = true;          // also time UObject::ProcessEvent (Blueprint events, RPCs)
+		bool profiler_plugins = true;         // also time other plugins' tick and timer callbacks
 		int profiler_worst_frames = 10;       // slowest frames written to the trace with every call
 		int profiler_trace_min_us = 50;       // calls shorter than this are left out of the trace
 		int profiler_summary_top = 15;        // rows in the summary
@@ -439,6 +440,7 @@ namespace Perf
 		ReadInt(prof, "DefaultCapture_Seconds", s.profiler_default_seconds, 5, 3600, "Profiler.", w);
 		ReadInt(prof, "MaxCapture_Seconds", s.profiler_max_seconds, 5, 3600, "Profiler.", w);
 		ReadBool(prof, "TimeBlueprintEvents", s.profiler_events, "Profiler.", w);
+		ReadBool(prof, "TimePluginCallbacks", s.profiler_plugins, "Profiler.", w);
 		ReadInt(prof, "TraceSlowestFrames", s.profiler_worst_frames, 0, 100, "Profiler.", w);
 		ReadInt(prof, "TraceMinCall_Microseconds", s.profiler_trace_min_us, 0, 1000000, "Profiler.", w);
 		ReadInt(prof, "SummaryRows", s.profiler_summary_top, 1, 200, "Profiler.", w);

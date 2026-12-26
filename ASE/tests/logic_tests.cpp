@@ -344,11 +344,13 @@ static void TestProfilerSettings()
 {
 	const Settings d = Parse("{}");
 	CHECK(d.profiler && d.profiler_default_seconds == 60 && d.profiler_max_seconds == 600);
+	CHECK(d.profiler_plugins);
 	CHECK(d.profiler_events && d.profiler_worst_frames == 10 && d.profiler_trace_min_us == 50 && d.profiler_summary_top == 15);
 
 	const Settings s = Parse(R"({ "Profiler": { "Enabled": false, "DefaultCapture_Seconds": 30, "MaxCapture_Seconds": 120,
-		"TimeBlueprintEvents": false, "TraceSlowestFrames": 0, "TraceMinCall_Microseconds": 10, "SummaryRows": 5 } })");
+		"TimeBlueprintEvents": false, "TimePluginCallbacks": false, "TraceSlowestFrames": 0, "TraceMinCall_Microseconds": 10, "SummaryRows": 5 } })");
 	CHECK(!s.profiler && s.profiler_default_seconds == 30 && s.profiler_max_seconds == 120);
+	CHECK(!s.profiler_plugins);
 	CHECK(!s.profiler_events && s.profiler_worst_frames == 0 && s.profiler_trace_min_us == 10 && s.profiler_summary_top == 5);
 	CHECK(s.warnings.empty());
 
@@ -456,6 +458,54 @@ static void TestRecorder()
 	CHECK(Near(trace["traceEvents"][3]["dur"].get<double>(), 20000.0));   // frame 1: 200 ticks = 20 ms = 20000 us
 }
 
+static void TestPluginTotals()
+{
+	using namespace Prof;
+	CHECK(ModuleLabel("D:\\ArkApi\\Plugins\\ArkShop\\ArkShop.dll") == "ArkShop");
+	CHECK(ModuleLabel("SpawnControl.dll.tmp") == "SpawnControl");
+	CHECK(ModuleLabel("a/b/NoDot") == "NoDot");
+	CHECK(ModuleLabel("") == "(unknown)");
+
+	int k1 = 0, k2 = 0, k3 = 0, k4 = 0, k5 = 0;
+	Recorder r(Options{}, 0);
+	Report report;
+	report.ticks_per_ms = 10.0;
+	CHECK(PluginTotals(r).empty());
+	CHECK(FormatSummary(r, report, 5).find("Plugin callbacks") == std::string::npos);
+
+	bool created = false;
+	auto add = [&](Kind kind, const void* key, const char* plugin, const char* name)
+	{
+		const std::uint32_t index = r.Index(kind, key, created);
+		r.SetName(index, std::string(plugin) + ": " + name);
+		r.SetPlugin(index, plugin);
+		return index;
+	};
+	const auto small = add(Kind::PluginTick, &k1, "Small", "Tick");
+	const auto big_tick = add(Kind::PluginTick, &k2, "Big", "Tick");
+	const auto big_timer = add(Kind::PluginTimer, &k3, "Big", "Timer");
+	add(Kind::PluginTimer, &k4, "Idle", "Timer");   // never ran: not listed
+	const auto event = r.Index(Kind::Event, &k5, created);
+
+	r.BeginFrame(1, 0, 0);
+	r.Push(small, 0); r.Pop(5);
+	r.Push(big_tick, 5); r.Pop(15);
+	r.Push(big_timer, 20);
+	r.Push(event, 30); r.Pop(60);   // an event the timer caused counts for the plugin
+	r.Pop(70);
+	r.BeginFrame(2, 100, 0);
+
+	const std::vector<PluginTotal> totals = PluginTotals(r);
+	CHECK(totals.size() == 2);
+	CHECK(totals[0].plugin == "Big" && totals[0].inclusive == 60 && totals[0].longest == 50);
+	CHECK(totals[1].plugin == "Small" && totals[1].inclusive == 5);
+	CHECK(r.Entries()[big_timer].stat.exclusive == 20);
+	const std::string summary = FormatSummary(r, report, 1);   // plugins are listed whatever SummaryRows is
+	CHECK(summary.find("  6.000  5.00  Big\n") != std::string::npos);
+	CHECK(summary.find("  0.500  0.50  Small\n") != std::string::npos);
+	CHECK(FormatCsv(r, report).find("\nPluginTimer,Big: Timer,1,") != std::string::npos);
+}
+
 static void CheckShipped(const Settings& s)
 {
 	CHECK(s.warnings.empty());
@@ -495,6 +545,7 @@ static void CheckShipped(const Settings& s)
 	CHECK(Near(s.hitch_threshold, 25.0));
 	CHECK(s.stats_log_max_mb == 5 && s.stats_log_files == 3);
 	CHECK(s.profiler && s.profiler_default_seconds == 60 && s.profiler_max_seconds == 600);
+	CHECK(s.profiler_plugins);
 	CHECK(s.profiler_events && s.profiler_worst_frames == 10 && s.profiler_trace_min_us == 50 && s.profiler_summary_top == 15);
 }
 
@@ -532,6 +583,7 @@ int main(int argc, char** argv)
 	TestStatsText();
 	TestProfilerSettings();
 	TestRecorder();
+	TestPluginTotals();
 	TestStructureRules();
 
 	if (argc > 1)

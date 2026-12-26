@@ -18,9 +18,9 @@
 //     structure counts, memory, and network totals sampled from every player connection (bandwidth,
 //     ping, packet loss, bandwidth-limited share), on demand and as a line in a rotating stats log.
 //   * Profiler (ServerPerformance.Profile): times actor and component ticks by class, Blueprint
-//     events by function, replication, garbage collection, navigation and tickable objects on the
-//     game thread for a set time, then writes a summary, a CSV and a trace of the slowest frames
-//     (Profiler.h, ProfileLogic.h).
+//     events by function, replication, garbage collection, navigation, tickable objects and other
+//     plugins' callbacks on the game thread for a set time, then writes a summary, a CSV and a trace
+//     of the slowest frames (Profiler.h, PluginCallbacks.h, ProfileLogic.h).
 //
 // The profiler's hooks are the only hooks, and they exist only while a capture runs. Everything
 // else runs from the server API's one-second timer and the RCON / admin console commands, all on
@@ -673,6 +673,7 @@ namespace
 
 	bool g_profiler_available = false;   // its offsets were checked when the plugin loaded
 	std::unique_ptr<Profiler::Capture> g_capture;   // reset in Plugin_Unload
+	int g_requested_capture = 0;         // seconds asked for by the command; OnTimer starts it
 
 	std::string ProfilesDir()
 	{
@@ -731,6 +732,25 @@ namespace
 		});
 	}
 
+	// Starts the capture the command asked for. Only called from OnTimer: no other plugin's callback is
+	// running then, so the profiler can put its wrappers around them. A command could come from inside one.
+	void StartRequestedCapture()
+	{
+		const int seconds = std::exchange(g_requested_capture, 0);
+		if (seconds <= 0 || g_capture)
+			return;
+		try
+		{
+			g_capture = std::make_unique<Profiler::Capture>(g_settings, seconds);
+		}
+		catch (const std::exception& error)
+		{
+			Log::GetLog()->error("Profile: could not start: {}", error.what());
+			return;
+		}
+		ReportImportant("Profile: capture started for " + std::to_string(seconds) + " s");
+	}
+
 	// ------------------------------------------------------------------------------------------
 	// Timer
 	// ------------------------------------------------------------------------------------------
@@ -745,6 +765,7 @@ namespace
 			ReportWritten();
 			if (g_capture && g_capture->Due())
 				FinishCapture();
+			StartRequestedCapture();
 
 			if (!g_settings_loaded || AsaApi::GetApiUtils().GetWorld() == nullptr)
 				return;
@@ -914,6 +935,8 @@ namespace
 		const std::string mode = args.size() > 1 ? Perf::Lower(args[1]) : std::string();
 		if (mode == "status")
 		{
+			if (g_requested_capture > 0)
+				return PROJECT_NAME ": the capture starts within a second";
 			if (!g_capture)
 				return PROJECT_NAME ": no profile capture is running";
 			return PROJECT_NAME ": profiling, " + Perf::FormatNumber(std::floor(g_capture->Elapsed())) + " of "
@@ -921,6 +944,8 @@ namespace
 		}
 		if (mode == "stop")
 		{
+			if (std::exchange(g_requested_capture, 0) > 0)
+				return PROJECT_NAME ": the capture was cancelled before it started";
 			if (!g_capture)
 				return PROJECT_NAME ": no profile capture is running";
 			FinishCapture();
@@ -931,7 +956,7 @@ namespace
 			return PROJECT_NAME ": the profiler is turned off (Profiler.Enabled in config.json)";
 		if (!g_profiler_available)
 			return PROJECT_NAME ": the profiler was turned on after the plugin loaded; reload the plugin itself (not only its config) to use it";
-		if (g_capture)
+		if (g_capture || g_requested_capture > 0)
 			return PROJECT_NAME ": a capture is already running (" PROJECT_NAME ".Profile status / stop)";
 		if (g_reports_pending)
 			return PROJECT_NAME ": the last capture's reports are still being written; try again in a few seconds";
@@ -947,17 +972,8 @@ namespace
 			seconds = static_cast<int>((std::min)(*number, static_cast<double>(g_settings.profiler_max_seconds)));
 		}
 
-		try
-		{
-			g_capture = std::make_unique<Profiler::Capture>(g_settings, seconds);
-		}
-		catch (const std::exception& error)
-		{
-			Log::GetLog()->error("Profile: could not start: {}", error.what());
-			return PROJECT_NAME ": could not start the profiler: " + std::string(error.what());
-		}
-		ReportImportant("Profile: capture started for " + std::to_string(seconds) + " s");
-		return PROJECT_NAME ": profiling the game thread for " + std::to_string(seconds) + " s. The summary goes to the API log "
+		g_requested_capture = seconds;
+		return PROJECT_NAME ": profiling the game thread for " + std::to_string(seconds) + " s, starting within a second. The summary goes to the API log "
 			"when it ends; " PROJECT_NAME ".Profile stop ends it early";
 	}
 
@@ -1065,6 +1081,7 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 		return;
 	g_registrations.clear(); // removes the commands and the timer
 	g_capture.reset();       // a running capture is dropped: its hooks are removed, nothing is written
+	g_requested_capture = 0;
 	g_profiler_available = false;
 
 	try

@@ -45,6 +45,7 @@
     "DefaultCapture_Seconds": 60,
     "MaxCapture_Seconds": 600,
     "TimeBlueprintEvents": true,
+    "TimePluginCallbacks": true,
     "TraceSlowestFrames": 10,
     "TraceMinCall_Microseconds": 50,
     "SummaryRows": 15
