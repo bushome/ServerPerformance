@@ -24,8 +24,8 @@ class, Blueprint events by function, replication by stage, garbage collection, o
 trace of the slowest frames that opens in Perfetto: a stand-in for Unreal Insights on a server build
 that has its tracing compiled out.
 
-**Status: in testing.** The ASA version runs on the test server (garbage-collection settings measured on a
-Lost Colony live save); the ASE version has not run on a server yet.
+**Status: in use.** Both versions run on live clusters. The garbage-collection settings were measured on a Lost
+Colony live save.
 
 | Folder | Game | Server API (submodule) | Player key |
 |---|---|---|---|
