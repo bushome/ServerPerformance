@@ -27,9 +27,9 @@ that has its tracing compiled out.
 **Status: in use.** Both versions run on live clusters. The garbage-collection settings were measured on a Lost
 Colony live save.
 
-**Last maintenance release before the server API's fmt/spdlog update.** Version 1.4 works on every API version and
+**Last maintenance release before the server API's fmt/spdlog update.** Version 1.5 works on every API version and
 fork that uses the old spdlog 0.16 / fmt 4.1, and stays available under Releases. The updated API is planned to keep
-loading plugins built for the old one. Once the next version of this plugin is out, 1.4 is marked as deprecated and
+loading plugins built for the old one. Once the next version of this plugin is out, 1.5 is marked as deprecated and
 gets no more patches.
 
 | Folder | Game | Server API (submodule) | Player key |
@@ -62,6 +62,16 @@ The logic (`src/PerfLogic.h`), the tests and the configs are the same in both fo
 - **`Structures.MinNetUpdateFrequency`** and **`Replication.GridUpdate_Frames`** exist only on ASA; ASE ignores them.
 
 Build and install steps are in each folder's README.
+
+## Version 1.5
+
+[Download](https://github.com/bushome/ServerPerformance/releases/tag/v1.5). ASA and ASE. Existing configs keep working. ASE has no
+changes in this version apart from the version number.
+
+- ASA: with `Replication.GridUpdate_Frames` above 1, a garbage collection waits one frame if the
+  latest refresh was skipped, and the first refresh after it is never skipped.
+- ASA: each replication grid counts its skipped refreshes separately, where all of them shared one count.
+- ASA: the profiler times taking an area out of the world as its own stage of level streaming.
 
 ## Version 1.4
 

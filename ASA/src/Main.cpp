@@ -947,7 +947,7 @@ namespace
 		if (!StartRelease("command", full, false))
 			return PROJECT_NAME ": the engine is not available";
 		return std::string(PROJECT_NAME ": garbage collection requested (") + (full ? "full purge" : "incremental purge")
-			+ "); the engine runs it on its next frame. A memory report follows in the log in 2 minutes";
+			+ "); the engine runs it within the next few frames. A memory report follows in the log in 2 minutes";
 	}
 
 	std::string CmdTrimMemory(const std::vector<std::string>&)

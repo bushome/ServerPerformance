@@ -4,14 +4,19 @@
 // is destroyed over the following frames, up to this many milliseconds in each, instead of all at once.
 //
 // A collection has two parts. Finding the unused objects needs the game to stand still and stays one
-// freeze. Destroying them does not, and Unreal can spread it: UEngine::ConditionalCollectGarbage carries
-// on with a pending purge every frame for gc.IncrementalGCTimePerFrame seconds. ARK never gets there,
-// because its two calls to TryCollectGarbage in that function ask for a full purge whatever the settings
-// say. The hook asks for an incremental one instead; everything after that is the engine's own code.
+// freeze (unless gc.AllowIncrementalReachability is on, which it isn't by default). Destroying them
+// does not, and Unreal can spread it: UEngine::ConditionalCollectGarbage carries on with a pending
+// purge every frame for gc.IncrementalGCTimePerFrame seconds. ARK never gets there, because its two
+// calls to TryCollectGarbage in that function ask for a full purge whatever the settings say. The hook
+// asks for an incremental one instead; everything after that is the engine's own code.
 //
 // What stays as it was:
 //   * A full purge requested through this plugin (ForceGC full, the memory releases) is still full.
-//   * Map loads and shutdown use CollectGarbage, which is not touched.
+//     It is the next collection that is, whoever asked for that one. Any other request that comes
+//     through TryCollectGarbage is spread even if it asked for a full purge: ARK's routine ones ask
+//     for the same, so they can't be told apart.
+//   * Anything that doesn't go through TryCollectGarbage: direct CollectGarbage calls (map loads,
+//     ARK's creature hibernation) and the purge at shutdown.
 //   * A collection that starts while objects are still waiting destroys those first, all at once.
 // The engine shrinks its object lookup tables only after a full purge, so with this on they keep their
 // largest size (the space is reused).

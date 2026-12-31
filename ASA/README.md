@@ -318,8 +318,9 @@ tens of thousands of creatures it can be most of the cost of replication. A
 
 With `3`, two refreshes out of three are skipped. A creature that spawns or comes into a player's range can
 show up two frames later. Creatures already in view are still sent as before. The frame that does the
-refresh costs the same as without the setting. No refresh is skipped while the engine is still destroying
-objects after a garbage collection.
+refresh costs the same as without the setting. The first refresh after a garbage collection is never
+skipped, nor is any while the engine is still destroying objects or the first one after that. If the latest
+refresh was skipped when a collection is due, the collection waits one frame so that a refresh can run first.
 
 A refresh that falls in a frame something else has already made long would make that hitch worse, so it
 waits for a shorter frame, up to `GridUpdate_MaxPostpone_Frames`. "Long" means at least 5 ms and 35% more work
@@ -327,7 +328,8 @@ than the recent average before the refresh is reached, so it adapts to how busy 
 `2`, a creature can show up four frames later at worst.
 
 Both can be changed or turned off with `ServerPerformance.Reload`. `ServerPerformance.Stats` shows how many
-refreshes were held back, and how many of those because the frame was running long.
+refreshes were held back, how many of those because the frame was running long, and how many ran because of a
+garbage collection.
 
 ### Stats
 
@@ -422,8 +424,9 @@ them as `RepInGrid` rows, with the number of actors under `calls`. While the sta
 **Engine stages.** The summary lists the parts of the engine's frame with their time per frame, how much
 of that is outside the timed calls inside them, and the longest single one. For a tick group, that second
 figure is scheduling plus the tick functions that belong to neither an actor nor a component. Stages can be
-inside one another: replication is part of `network: replicate and send`, and the creature AI is part of the
-world settings actor's tick.
+inside one another: replication is part of `network: replicate and send`, the creature AI is part of the
+world settings actor's tick, and `level streaming: take an area out of the world` is part of
+`level streaming: load and unload`.
 
 Below that comes the time between the stages that no timed call accounts for, with the stages on either side
 of it and the frame its longest one was in. Timers run between the tick groups and `Tickables`. The profiler

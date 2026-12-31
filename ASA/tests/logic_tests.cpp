@@ -421,6 +421,68 @@ static void TestGridUpdate()
 	CHECK(play(wait, "LLLs") == "..R." );        // and the wait starts afresh: two more allowed
 	CHECK(wait.Calls() == wait.Held() + 8);
 
+	// Two grids, each called once per frame. c = a collection after the calls (where the engine has it),
+	// b = one before them, d = both, p = still destroying objects. The answers for grid A.
+	auto grids = [](GridGates& g, std::uint64_t& frame, std::uint64_t& collection, const std::string& frames)
+	{
+		static const int a = 0, b = 0;
+		std::string first, second;
+		for (char f : frames)
+		{
+			++frame;
+			if (f == 'b' || f == 'd')
+				collection = frame;
+			first += g.ShouldRun(&a, frame, collection, f == 'p', f == 'M', f == 'L') ? 'R' : '.';
+			second += g.ShouldRun(&b, frame, collection, f == 'p', f == 'M', f == 'L') ? 'R' : '.';
+			if (f == 'c' || f == 'd')
+				collection = frame;
+		}
+		return first == second ? first : first + "/" + second;
+	};
+	std::uint64_t frame = 1000, collection = 0;
+	GridGates two;
+	two.SetInterval(3);
+	two.SetMaxPostpone(2);
+	CHECK(grids(two, frame, collection, "sssssss") == "R..R..R");   // each keeps its own count
+	CHECK(two.Grids() == 2 && two.Calls() == 14 && two.Held() == 8 && two.Collected() == 0);
+	CHECK(grids(two, frame, collection, "scsss") == "..R..");       // a collection: the next call runs
+	CHECK(two.Collected() == 2);
+	CHECK(grids(two, frame, collection, "bssss") == "RR..R");       // before the calls: that one, and the next to be sure
+	CHECK(grids(two, frame, collection, "dssss") == "RR..R");       // two in one frame leave the same number
+	CHECK(two.Collected() == 10);
+	CHECK(grids(two, frame, collection, "cpppsssss") == ".RRRR..R.");   // while destroying, and once after it
+	CHECK(two.Collected() == 18);
+	CHECK(grids(two, frame, collection, "spsss") == ".RR..");       // destroying that started without a new number
+	CHECK(grids(two, frame, collection, "LLLss") == "..R..");       // long frames: waits two, then runs
+	CHECK(two.Postponed() == 4);
+	CHECK(grids(two, frame, collection, "Msss") == "R..R");
+	two.SetInterval(1);
+	CHECK(two.Interval() == 1 && grids(two, frame, collection, "sss") == "RRR");
+	two.SetInterval(3);
+	CHECK(grids(two, frame, collection, "ss") == "R.");
+	frame += GridGates::kForgetFrames;
+	CHECK(grids(two, frame, collection, "Ls") == "R.");             // not seen for a while: runs at once
+	static const int c = 0;
+	frame += GridGates::kForgetFrames + 1;
+	CHECK(two.ShouldRun(&c, frame, collection, false, false, true) && two.Grids() == 1);   // the old ones are gone
+
+	// A collection waits one frame for a held back call.
+	GridGates late;
+	late.SetInterval(5);
+	CHECK(!late.DelayCollection(frame));                          // no grid at all
+	CHECK(grids(late, frame, collection, "s") == "R" && !late.DelayCollection(frame));
+	CHECK(grids(late, frame, collection, "s") == "." && late.DelayCollection(frame));
+	CHECK(!late.DelayCollection(frame));                          // asked again: not twice
+	CHECK(grids(late, frame, collection, "s") == "R");            // the call it waited for
+	CHECK(!late.DelayCollection(frame));
+	collection = frame;                                           // the collection
+	CHECK(grids(late, frame, collection, "sss") == "R..");
+	CHECK(!late.DelayCollection(frame));                          // held back, but too soon after the last delay
+	CHECK(grids(late, frame, collection, "ssssssss") == "..R....R");
+	CHECK(grids(late, frame, collection, "s") == "." && !late.DelayCollection(frame + 2));   // not called lately
+	CHECK(late.DelayCollection(frame + 1) && !late.DelayCollection(frame + 2));   // the call never comes: go ahead
+	CHECK(late.Delays() == 2);
+
 	FrameLoad load;
 	CHECK(!load.IsLong(-1.0) && load.Average() < 0.0);
 	CHECK(!load.IsLong(std::nan("")) && load.Average() < 0.0);

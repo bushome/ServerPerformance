@@ -10,11 +10,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -577,6 +580,133 @@ namespace Perf
 		std::uint64_t calls_ = 0;
 		std::uint64_t held_total_ = 0;
 		std::uint64_t postponed_total_ = 0;
+	};
+
+	// One EveryNth per replication grid, plus the rules for garbage collections: a grid's calls run while
+	// objects are still being destroyed, and so does its first call after that and after any collection.
+	// DelayCollection lets a held back call run before a collection starts.
+	//
+	// A grid is known by its address. The engine gives another one the same address only after a
+	// collection has freed the first, so its first call runs like any other first call after a
+	// collection. (If something replaced a grid in place, the new one would go on with the old count.)
+	class GridGates
+	{
+	public:
+		// A grid not seen for this many frames is forgotten. The first call of a new or forgotten one runs.
+		static constexpr std::uint64_t kForgetFrames = 300;
+		static constexpr std::uint64_t kDelayApartFrames = 10;
+
+		void SetInterval(int interval)
+		{
+			interval_ = (std::max)(interval, 1);
+			for (auto& entry : grids_)
+				entry.second.gate.SetInterval(interval_);
+		}
+
+		void SetMaxPostpone(int calls)
+		{
+			max_postpone_ = (std::max)(calls, 0);
+			for (auto& entry : grids_)
+				entry.second.gate.SetMaxPostpone(max_postpone_);
+		}
+
+		// `grid` only tells the grids apart and is never read through. `collection` is the frame of the
+		// last collection. If that is the frame of the grid's last call, the collection may have come
+		// before or after that call, so it counts as after.
+		bool ShouldRun(const void* grid, std::uint64_t frame, std::uint64_t collection, bool purging, bool must_run, bool bad_moment)
+		{
+			auto found = grids_.find(grid);
+			if (found != grids_.end() && frame - found->second.frame > kForgetFrames)
+			{
+				grids_.erase(found);
+				found = grids_.end();
+			}
+			const bool first = found == grids_.end();
+			if (first)
+			{
+				ForgetOld(frame);
+				Grid fresh;
+				fresh.gate.SetInterval(interval_);
+				fresh.gate.SetMaxPostpone(max_postpone_);
+				found = grids_.emplace(grid, fresh).first;
+			}
+
+			Grid& state = found->second;
+			const bool collected = purging || state.purging || state.wanted || (!first && collection >= state.frame);
+			state.frame = frame;
+			state.purging = purging;
+
+			const std::uint64_t postponed = state.gate.Postponed();
+			const bool run = state.gate.ShouldRun(must_run || first || collected, bad_moment);
+			state.held = !run;
+			state.wanted = false;
+			++calls_;
+			held_total_ += run ? 0 : 1;
+			postponed_total_ += state.gate.Postponed() - postponed;
+			collected_total_ += collected ? 1 : 0;
+			return run;
+		}
+
+		// Call when a collection is about to start. true = put it off to the next frame: a grid's latest
+		// call was held back, and its next one will now run. Never true twice within kDelayApartFrames, so
+		// the engine's next try goes ahead whether or not that call comes. A grid that wasn't called in this
+		// frame or the last one is left out: the engine isn't updating it either (nobody is connected).
+		bool DelayCollection(std::uint64_t frame)
+		{
+			if (delayed_ && frame - delayed_frame_ < kDelayApartFrames)
+				return false;
+			bool wanted = false;
+			for (auto& entry : grids_)
+			{
+				Grid& state = entry.second;
+				if (!state.held || frame - state.frame > 1)
+					continue;
+				state.wanted = true;
+				wanted = true;
+			}
+			if (wanted)
+			{
+				delayed_ = true;
+				delayed_frame_ = frame;
+				++delays_total_;
+			}
+			return wanted;
+		}
+
+		int Interval() const { return interval_; }
+		std::size_t Grids() const { return grids_.size(); }
+		std::uint64_t Calls() const { return calls_; }
+		std::uint64_t Held() const { return held_total_; }             // postponed ones included
+		std::uint64_t Postponed() const { return postponed_total_; }
+		std::uint64_t Collected() const { return collected_total_; }   // run because of a collection
+		std::uint64_t Delays() const { return delays_total_; }         // collections put off by a frame
+
+	private:
+		struct Grid
+		{
+			EveryNth gate;
+			std::uint64_t frame = 0;   // of its last call
+			bool purging = false;      // objects were still being destroyed at its last call
+			bool held = false;         // its last call was held back
+			bool wanted = false;       // a collection is waiting for its next call
+		};
+
+		void ForgetOld(std::uint64_t frame)
+		{
+			for (auto it = grids_.begin(); it != grids_.end();)
+				it = frame - it->second.frame > kForgetFrames ? grids_.erase(it) : std::next(it);
+		}
+
+		std::unordered_map<const void*, Grid> grids_;
+		int interval_ = 1;
+		int max_postpone_ = 0;
+		std::uint64_t calls_ = 0;
+		std::uint64_t held_total_ = 0;
+		std::uint64_t postponed_total_ = 0;
+		std::uint64_t collected_total_ = 0;
+		std::uint64_t delays_total_ = 0;
+		std::uint64_t delayed_frame_ = 0;
+		bool delayed_ = false;
 	};
 
 	// Tells whether a frame is running long, from how far into the frame the same point is reached

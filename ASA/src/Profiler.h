@@ -106,6 +106,7 @@ namespace Profiler
 	inline constexpr const char* kStageComponents = "UWorld.SendAllEndOfFrameUpdatesInternal(UWorld::EEndOfFrameUpdateLocation)";
 	inline constexpr const char* kStageStreamingState = "UWorld.InternalUpdateStreamingState()";
 	inline constexpr const char* kStageStreaming = "UWorld.UpdateLevelStreaming(TOptional<UE::FTimeout>&)";
+	inline constexpr const char* kStageRemoveLevel = "UWorld.RemoveFromWorld(ULevel*,bool,TOptional<UE::FTimeout>&,FNetLevelVisibilityTransactionId,ULevelStreaming*)";
 	inline constexpr const char* kStageTracesStart = "UWorld.ResetAsyncTrace()";
 	inline constexpr const char* kStageTracesEnd = "UWorld.FinishAsyncTrace()";
 	inline constexpr const char* kStageReceive = "UIpNetDriver.TickDispatch(float)";
@@ -124,7 +125,7 @@ namespace Profiler
 
 	inline constexpr const char* kEngineFunctions[] = {
 		kStageGather, kStageTickEnd, kStagePhysicsStart, kStagePhysicsEnd, kStageComponents,
-		kStageStreamingState, kStageStreaming, kStageTracesStart, kStageTracesEnd, kStageReceive,
+		kStageStreamingState, kStageStreaming, kStageRemoveLevel, kStageTracesStart, kStageTracesEnd, kStageReceive,
 		kStageSend, kStageConnection, kStageGarbageCheck, kStageAsyncLoading, kStageStructureTrees,
 		kStageStructureKills, kStageCoreTicker, kTickGroup, kFrameWait, kDeferredTicks, kDinoAITick
 	};
@@ -240,8 +241,16 @@ namespace Profiler
 			~Scope()
 			{
 				// A capture that stopped while this call was running bumped the generation: skip.
-				if (generation_ != 0 && generation_ == g_generation && g_recorder != nullptr)
+				if (generation_ == 0 || generation_ != g_generation || g_recorder == nullptr)
+					return;
+				try
+				{
 					g_recorder->Pop(Now());
+				}
+				catch (...)
+				{
+					// Out of memory for the trace event. The call itself is already counted.
+				}
 			}
 
 			Scope(const Scope&) = delete;
@@ -515,6 +524,7 @@ namespace Profiler
 		DECLARE_HOOK(UWorld_SendAllEndOfFrameUpdatesInternal, void, UWorld*, int);
 		DECLARE_HOOK(UWorld_InternalUpdateStreamingState, void, UWorld*);
 		DECLARE_HOOK(UWorld_UpdateLevelStreaming, void, UWorld*, void*);
+		DECLARE_HOOK(UWorld_RemoveFromWorld, void, UWorld*, void*, bool, void*, unsigned int, void*);
 		DECLARE_HOOK(UWorld_ResetAsyncTrace, void, UWorld*);
 		DECLARE_HOOK(UWorld_FinishAsyncTrace, void, UWorld*);
 		DECLARE_HOOK(UIpNetDriver_TickDispatch, void, void*, float);
@@ -570,6 +580,13 @@ namespace Profiler
 		{
 			const Scope scope(Prof::Kind::EngineStage, "level streaming: load and unload");
 			UWorld_UpdateLevelStreaming_original(world, timeout);
+		}
+
+		// Inside "load and unload". The transaction is a 4-byte struct passed by value.
+		void __fastcall Hook_UWorld_RemoveFromWorld(UWorld* world, void* level, bool incremental, void* timeout, unsigned int transaction, void* streaming)
+		{
+			const Scope scope(Prof::Kind::EngineStage, "level streaming: take an area out of the world");
+			UWorld_RemoveFromWorld_original(world, level, incremental, timeout, transaction, streaming);
 		}
 
 		void __fastcall Hook_UWorld_ResetAsyncTrace(UWorld* world)
@@ -856,6 +873,7 @@ namespace Profiler
 				hooks_.emplace_back(kStageComponents, &Hook_UWorld_SendAllEndOfFrameUpdatesInternal, &UWorld_SendAllEndOfFrameUpdatesInternal_original);
 				hooks_.emplace_back(kStageStreamingState, &Hook_UWorld_InternalUpdateStreamingState, &UWorld_InternalUpdateStreamingState_original);
 				hooks_.emplace_back(kStageStreaming, &Hook_UWorld_UpdateLevelStreaming, &UWorld_UpdateLevelStreaming_original);
+				hooks_.emplace_back(kStageRemoveLevel, &Hook_UWorld_RemoveFromWorld, &UWorld_RemoveFromWorld_original);
 				hooks_.emplace_back(kStageTracesStart, &Hook_UWorld_ResetAsyncTrace, &UWorld_ResetAsyncTrace_original);
 				hooks_.emplace_back(kStageTracesEnd, &Hook_UWorld_FinishAsyncTrace, &UWorld_FinishAsyncTrace_original);
 				hooks_.emplace_back(kStageReceive, &Hook_UIpNetDriver_TickDispatch, &UIpNetDriver_TickDispatch_original);

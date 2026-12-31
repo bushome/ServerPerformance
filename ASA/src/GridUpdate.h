@@ -14,11 +14,21 @@
 //   * An actor that spawned since the last update is in no cell yet, so nobody receives it until the
 //     next one. One that crossed into a player's range arrives equally late.
 //   * An actor removed the normal way leaves its cells straight away, not through this update. One
-//     that is gone without that is only dropped by the update. The stages after it check a weak
-//     pointer for every actor before touching it, and no update is held back while the garbage
-//     collector is still destroying objects.
+//     that is gone without that is only dropped by the update. The update itself and the stages after
+//     it check a weak pointer before touching an actor, with one exception: when the grid is being
+//     rebuilt (bNeedsRebuild, which the update itself can also set), it reads the actor first. An
+//     entry must therefore not still be there when a garbage collection frees its actor's memory:
+//       - When a collection is due and the latest update was held back, the collection waits one frame
+//         and the update in that frame runs. The hook on TryCollectGarbage answers "not now", as that
+//         function does itself while the object tables are locked; UEngine::ConditionalCollectGarbage
+//         then tries again in the next frame. Not covered: direct CollectGarbage calls (map loads,
+//         ARK's creature hibernation). The admin cheats that collect at once don't try again, so with
+//         this setting on they may need to be repeated; ServerPerformance.ForceGC doesn't.
+//       - The first update after any collection runs, and so does every one while objects are still
+//         being destroyed and the first one after that.
+//   * Each grid has its own count, so one that must update doesn't change when the others do.
 //
-// The hook exists only while GridUpdate_Frames is above 1. So does the every-frame callback that notes
+// The hooks exist only while GridUpdate_Frames is above 1. So does the every-frame callback that notes
 // when the frame's work starts (AsaApi runs it just before UWorld::Tick, after the engine's wait).
 
 #include "API/ARK/Ark.h"
@@ -37,11 +47,14 @@
 namespace GridUpdate
 {
 	inline constexpr const char* kUpdate = Profiler::kRepGrid;
+	inline constexpr const char* kTryCollect = Profiler::kTryCollect;
 	inline constexpr const char* kPurgePending = "Global.IsIncrementalPurgePending()";
 	inline constexpr const char* kNeedsRebuild = "UReplicationGraphNode_GridSpatialization2D.bNeedsRebuild";
 	inline constexpr const char* kPathName = "UObjectBaseUtility.GetPathName(UObject*,FString&)";
 	inline constexpr const char* kClass = "UObjectBase.ClassPrivate";
 	inline constexpr const char* kGameThread = "Global.GGameThreadId";
+	inline constexpr const char* kFrameCounter = "Global.GFrameCounter";
+	inline constexpr const char* kLastCollection = "Global.GLastGCFrame";   // the engine sets it in every collection
 	inline constexpr const char* kFrameCallback = PROJECT_NAME ".GridFrameStart";
 	inline constexpr const char* kMovingGrid = "/Script/ShooterGame.ShooterGraphNode_DynamicSpatialGrid";
 
@@ -50,11 +63,12 @@ namespace GridUpdate
 	// Call while the plugin loads: a missing name then stops the load instead of the server.
 	inline void RequireSymbols()
 	{
-		for (const char* name : { kUpdate, kPurgePending, kPathName })
+		for (const char* name : { kUpdate, kTryCollect, kPurgePending, kPathName })
 			(void)GetAddress(std::string(name));
 		for (const char* name : { kNeedsRebuild, kClass })
 			(void)GetAddress(static_cast<const void*>(nullptr), std::string(name));
-		(void)GetDataAddress(std::string(kGameThread));
+		for (const char* name : { kGameThread, kFrameCounter, kLastCollection })
+			(void)GetDataAddress(std::string(name));
 		g_checked = true;
 	}
 
@@ -62,9 +76,13 @@ namespace GridUpdate
 	{
 		// Read and written on the game thread only.
 		using Clock = std::chrono::steady_clock;
-		inline Perf::EveryNth g_gate;
+		inline Perf::GridGates g_gates;
 		inline Perf::FrameLoad g_load;
 		inline Clock::time_point g_frame_start{};   // when this frame's work started; empty = not seen
+		inline std::uint64_t g_load_frame = 0;      // the frame g_running_long is about
+		inline bool g_running_long = false;
+		inline const std::uint64_t* g_frame_counter = nullptr;
+		inline const std::uint64_t* g_last_collection = nullptr;
 		inline std::unordered_map<const UClass*, bool> g_moving_grid;   // is this node class the moving grid?
 		inline bool(__fastcall* g_purge_pending)() = nullptr;
 		inline DWORD64 g_needs_rebuild = 0;
@@ -89,6 +107,17 @@ namespace GridUpdate
 			return start == Clock::time_point{} ? -1.0 : std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 		}
 
+		// Measured at the first grid of a frame; the others get the same answer.
+		inline bool RunningLong(std::uint64_t frame)
+		{
+			if (frame != g_load_frame)
+			{
+				g_load_frame = frame;
+				g_running_long = g_load.IsLong(MillisecondsIntoFrame());
+			}
+			return g_running_long;
+		}
+
 		// If anything is off, the engine's update runs as usual.
 		inline bool ShouldUpdate(const UObject* node) noexcept
 		{
@@ -97,8 +126,8 @@ namespace GridUpdate
 				if (node == nullptr || GetCurrentThreadId() != g_game_thread || !IsMovingGrid(node))
 					return true;
 				const bool rebuild = *(reinterpret_cast<const char*>(node) + g_needs_rebuild) != 0;
-				const bool running_long = g_load.IsLong(MillisecondsIntoFrame());
-				return g_gate.ShouldRun(rebuild || g_purge_pending(), running_long);
+				const std::uint64_t frame = *g_frame_counter;
+				return g_gates.ShouldRun(node, frame, *g_last_collection, g_purge_pending(), rebuild, RunningLong(frame));
 			}
 			catch (...)
 			{
@@ -113,9 +142,18 @@ namespace GridUpdate
 			if (ShouldUpdate(node))
 				GridSpatialization2D_Update_original(node);
 		}
+
+		DECLARE_HOOK(TryCollectGarbage_Grid, bool, unsigned int, bool);
+
+		bool __fastcall Hook_TryCollectGarbage_Grid(unsigned int keep_flags, bool full_purge)
+		{
+			if (GetCurrentThreadId() == g_game_thread && g_gates.DelayCollection(*g_frame_counter))
+				return false;
+			return TryCollectGarbage_Grid_original(keep_flags, full_purge);
+		}
 	} // namespace Detail
 
-	// The hook. Make and destroy it on the game thread, outside the engine's replication.
+	// The hooks. Make and destroy it on the game thread, outside the engine's replication.
 	class Throttle
 	{
 	public:
@@ -126,12 +164,25 @@ namespace GridUpdate
 			g_needs_rebuild = GetAddress(static_cast<const void*>(nullptr), kNeedsRebuild);
 			g_class = GetAddress(static_cast<const void*>(nullptr), kClass);
 			g_game_thread = static_cast<DWORD>(*reinterpret_cast<const unsigned int*>(GetDataAddress(kGameThread)));
-			g_gate = Perf::EveryNth{};
+			g_frame_counter = reinterpret_cast<const std::uint64_t*>(GetDataAddress(kFrameCounter));
+			g_last_collection = reinterpret_cast<const std::uint64_t*>(GetDataAddress(kLastCollection));
+			g_gates = Perf::GridGates{};
 			g_load = Perf::FrameLoad{};
 			g_frame_start = Clock::time_point{};
+			g_load_frame = 0;
+			g_running_long = false;
 			Set(frames, max_postpone);
 			frame_start_ = PluginGuards::TickCallback(kFrameCallback, [](float) { g_frame_start = Clock::now(); });
+			collect_hook_ = PluginGuards::HookGuard(kTryCollect, &Hook_TryCollectGarbage_Grid, &TryCollectGarbage_Grid_original);
 			hook_ = PluginGuards::HookGuard(kUpdate, &Hook_GridSpatialization2D_Update, &GridSpatialization2D_Update_original);
+		}
+
+		~Throttle()
+		{
+			hook_.Reset();
+			collect_hook_.Reset();
+			Detail::g_gates = Perf::GridGates{};
+			Detail::g_moving_grid.clear();
 		}
 
 		Throttle(const Throttle&) = delete;
@@ -139,20 +190,25 @@ namespace GridUpdate
 
 		void Set(int frames, int max_postpone)
 		{
-			Detail::g_gate.SetMaxPostpone(max_postpone);
-			if (frames != Detail::g_gate.Interval())
-				Detail::g_gate.SetInterval(frames);
+			Detail::g_gates.SetMaxPostpone(max_postpone);
+			if (frames != Detail::g_gates.Interval())
+				Detail::g_gates.SetInterval(frames);
 		}
 
 		std::string Describe() const
 		{
-			return "Replication grid: positions updated every " + std::to_string(Detail::g_gate.Interval()) + " frames ("
-				+ std::to_string(Detail::g_gate.Held()) + " of " + std::to_string(Detail::g_gate.Calls()) + " updates held back, "
-				+ std::to_string(Detail::g_gate.Postponed()) + " of them because the frame was running long)";
+			const Perf::GridGates& gates = Detail::g_gates;
+			return "Replication grid: positions updated every " + std::to_string(gates.Interval()) + " frames ("
+				+ std::to_string(gates.Held()) + " of " + std::to_string(gates.Calls()) + " updates held back, "
+				+ std::to_string(gates.Postponed()) + " of them because the frame was running long; "
+				+ std::to_string(gates.Collected()) + " run because of a garbage collection; "
+				+ std::to_string(gates.Delays()) + " collections waited a frame; grids: "
+				+ std::to_string(gates.Grids()) + ")";
 		}
 
 	private:
 		PluginGuards::Registration frame_start_;
+		PluginGuards::HookGuard collect_hook_;
 		PluginGuards::HookGuard hook_;
 	};
 } // namespace GridUpdate
